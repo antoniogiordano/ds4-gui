@@ -1,0 +1,836 @@
+/* Runs the real core against a fake ds4-server. */
+#include "../core/agent.h"
+#include "../core/blender.h"
+#include "../core/chats.h"
+#include "../core/http.h"
+#include "../core/live.h"
+#include "../core/loop.h"
+#include "../core/md.h"
+#include "../core/server.h"
+#include "../core/tools.h"
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#include <arpa/inet.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+
+typedef struct { const char *text, *think, *tool, *args; enum { FULL, HANG, CUT, REFUSE, FULLCTX, BADCALL } how; int used; } reply;
+static struct {
+    pthread_mutex_t lock;
+    int fd, port, count, seen, dropped;
+    const char *status;                        /* body of /v1/status, NULL: not supported */
+    reply replies[16];
+    char *requests[16];
+} fake = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static void put(int fd, const char *s) { if (write(fd, s, strlen(s)) < 0) {} }
+static void event(int fd, const char *a, const char *text, const char *z) {
+    buf b = {0};
+    buf_printf(&b, "data: %s", a); buf_json(&b, text); buf_printf(&b, "%s\n\n", z);
+    /* Tiny writes: events and UTF-8 sequences get split across reads. */
+    for (size_t i = 0; i < b.len; i += 7) if (write(fd, b.p + i, b.len - i < 7 ? b.len - i : 7) < 0) {}
+    buf_free(&b);
+}
+static void *serve(void *arg) {
+    (void)arg;
+    for (;;) {
+        int fd = accept(fake.fd, NULL, NULL), on = 1;
+        if (fd < 0) return NULL;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+        buf b = {0};
+        char data[4096], *end = NULL;
+        size_t need = 0;
+        for (ssize_t n; (!end || b.len < need) && (n = read(fd, data, sizeof data)) > 0;) {
+            buf_add(&b, data, (size_t)n);
+            if (!end && (end = strstr(b.p, "\r\n\r\n"))) need = (size_t)(end - b.p) + 4 + strtoul(strstr(b.p, "Content-Length: ") + 16, NULL, 10);
+        }
+        if (!end || b.len < need) { close(fd); buf_free(&b); continue; } /* stopped before asking */
+        if (!strncmp(b.p, "GET /v1/status", 14)) {
+            pthread_mutex_lock(&fake.lock);
+            put(fd, fake.status ? "HTTP/1.1 200 OK\r\n\r\n" : "HTTP/1.1 404 Not Found\r\n\r\n{}");
+            if (fake.status) put(fd, fake.status);
+            pthread_mutex_unlock(&fake.lock);
+            close(fd); buf_free(&b); continue;
+        }
+        if (!strncmp(b.p, "GET", 3)) {
+            put(fd, "HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"context_length\":32768,\"architecture\":{\"input_modalities\":[\"text\",\"image\"]},\"supported_parameters\":[\"seed\",\"inject\"]}]}");
+            close(fd); buf_free(&b); continue;
+        }
+        pthread_mutex_lock(&fake.lock);
+        CHECK(fake.seen < fake.count);
+        fake.requests[fake.seen] = xstrdup(strstr(b.p, "\r\n\r\n") + 4);
+        reply r = fake.replies[fake.seen++];
+        pthread_mutex_unlock(&fake.lock);
+        buf_free(&b);
+        if (r.how == REFUSE) put(fd, "HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":{\"message\":\"too long\",\"code\":\"context_length_exceeded\"}}");
+        else {
+            put(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            if (r.think) event(fd, "{\"choices\":[{\"delta\":{\"reasoning_content\":", r.think, "}}]}");
+            if (r.text) event(fd, "{\"choices\":[{\"delta\":{\"content\":", r.text, "}}]}");
+            if (r.tool) {
+                event(fd, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":", r.tool, "}}]}}]}");
+                char half[16];
+                snprintf(half, sizeof half, "%.6s", r.args);
+                event(fd, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":", half, "}}]}}]}");
+                event(fd, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":", r.args + strlen(half), "}}]}}]}");
+            }
+            if (r.how == HANG) { while (read(fd, data, sizeof data) > 0) {} pthread_mutex_lock(&fake.lock); fake.dropped++; pthread_mutex_unlock(&fake.lock); }
+            else if (r.how == FULL || r.how == FULLCTX || r.how == BADCALL) {
+                char z[100];
+                snprintf(z, sizeof z, "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":5}}", r.used ? r.used : 10);
+                event(fd, "{\"choices\":[{\"delta\":{},\"finish_reason\":", r.how == FULLCTX ? "length" : r.how == BADCALL ? "invalid_tool_call" : r.tool ? "tool_calls" : "stop", z);
+                put(fd, "data: [DONE]\n\n");
+            }
+        }
+        close(fd);
+    }
+}
+
+static bool tool_ok(const char *name, const char *args, const char *expect);
+static struct { pthread_mutex_t lock; int waiting, running, tokens, options, items; bool idle; item_kind kind; char last[600], text[600], think[600], output[600]; } ui = {.lock = PTHREAD_MUTEX_INITIALIZER};
+static void on_ui(void *ctx, const agent_event *e) {
+    (void)ctx;
+    pthread_mutex_lock(&ui.lock);
+    if (e->type == EV_STATUS) { ui.idle = !e->busy; ui.tokens = e->tokens; }
+    if (e->type == EV_APPEND && e->field == FIELD_TEXT) strlcat(ui.text, e->text, sizeof ui.text);
+    if (e->type == EV_APPEND && e->field == FIELD_REASONING) strlcat(ui.think, e->text, sizeof ui.think);
+    if (e->type == EV_ITEM) {
+        ui.kind = e->kind;
+        ui.items++;
+        if (e->kind == ITEM_TOOL) ui.options = (int)e->option_count * (e->multiple ? -1 : 1);
+        if (e->kind == ITEM_NOTE || e->kind == ITEM_ERROR) snprintf(ui.last, sizeof ui.last, "%s", e->text);
+        if (e->kind == ITEM_TOOL) {
+            ui.waiting = e->status == TOOL_WAITING ? e->id : 0;
+            ui.running = e->status == TOOL_RUNNING;
+            snprintf(ui.output, sizeof ui.output, "%s", e->output ? e->output : "");
+        }
+    }
+    pthread_mutex_unlock(&ui.lock);
+}
+#define UNTIL(cond) do { bool ok_ = false; for (int i_ = 0; i_ < 1000 && !ok_; i_++) { \
+    pthread_mutex_lock(&ui.lock); pthread_mutex_lock(&fake.lock); ok_ = (cond); pthread_mutex_unlock(&fake.lock); pthread_mutex_unlock(&ui.lock); \
+    if (!ok_) usleep(5000); } if (!ok_) { fprintf(stderr, "%s:%d: timeout: %s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
+
+static char dir[1024], err[ERR_MAX];
+static agent *begin(const reply *r, int n) {
+    pthread_mutex_lock(&fake.lock);
+    for (int i = 0; i < fake.seen; i++) free(fake.requests[i]);
+    memcpy(fake.replies, r, (size_t)n * sizeof *r);
+    fake.count = n; fake.seen = fake.dropped = 0;
+    pthread_mutex_unlock(&fake.lock);
+    memset(ui.last, 0, sizeof ui.last); memset(ui.text, 0, sizeof ui.text); memset(ui.think, 0, sizeof ui.think);
+    ui.waiting = 0;
+    agent *a = agent_new(dir, fake.port, on_ui, NULL, err);
+    CHECK(a);
+    return a;
+}
+#define SEND(a, t) do { ui.idle = false; CHECK(agent_send(a, t, NULL, 0, err)); } while (0)
+static const char *in(const char *name) { static char p[4][1200]; static int k; k = (k + 1) % 4; snprintf(p[k], sizeof p[k], "%s/%s", dir, name); return p[k]; }
+static bool exists(const char *name) { return !access(in(name), F_OK); }
+static const json *last_message(json *req) { const json *m = json_first(json_get(req, "messages")); while (m->next) m = m->next; return m; }
+
+static void approvals(void) {
+    agent *a = begin((reply[]){{.tool = "bash", .args = "{\"command\":\"touch made && echo hi\"}"}, {.text = "naïve café ok"}}, 2);
+    SEND(a, "go");
+    UNTIL(ui.waiting);
+    CHECK(!exists("made"));
+    agent_answer(a, ui.waiting + 99, true);    /* another card's id */
+    usleep(50000);
+    CHECK(!exists("made"));
+    agent_answer(a, ui.waiting, true);
+    UNTIL(ui.idle);
+    CHECK(exists("made") && ui.tokens == 15 && !strcmp(ui.text, "naïve café ok"));
+    json *j = json_parse(fake.requests[1]);
+    CHECK(!strcmp(json_str(json_get(last_message(j), "content")), "hi"));
+    CHECK(!strcmp(json_str(json_get(last_message(j), "tool_call_id")), "c1"));
+    json_free(j);
+    agent_free(a);
+
+    a = begin((reply[]){{.tool = "write", .args = "{\"path\":\"denied\",\"content\":\"x\"}"}, {.text = "ok"}}, 2);
+    SEND(a, "go");
+    UNTIL(ui.waiting);
+    agent_answer(a, ui.waiting, false);
+    UNTIL(ui.idle);
+    CHECK(!exists("denied") && strstr(fake.requests[1], "The user denied"));
+    agent_free(a);
+}
+
+static void auto_edit(void) {
+    agent *a = begin((reply[]){{.tool = "write", .args = "{\"path\":\"auto.txt\",\"content\":\"one\"}"},
+        {.tool = "edit", .args = "{\"path\":\"auto.txt\",\"old\":\"one\",\"new\":\"two\"}"},
+        {.tool = "write", .args = "{\"path\":\"../auto-out\",\"content\":\"x\"}"},
+        {.tool = "write", .args = "{\"path\":\"./.GIT/hooks/pre-commit\",\"content\":\"x\"}"},
+        {.tool = "bash", .args = "{\"command\":\"touch auto-bash\"}"},
+        {.tool = "write", .args = "{\"path\":\"auto-off\",\"content\":\"x\"}"}, {.text = "ok"}}, 7);
+    agent_options o = {.think = THINK_HIGH, .auto_edit = true};
+    agent_set_options(a, &o);
+    SEND(a, "go");
+    UNTIL(ui.waiting && fake.seen == 4);       /* the first to ask is the one in .git */
+    CHECK(tool_ok("read", "{\"path\":\"auto.txt\"}", "two") && !exists("../auto-out") && !exists(".GIT") && !exists(".git"));
+    agent_answer(a, ui.waiting, false);
+    UNTIL(ui.waiting && fake.seen == 5);
+    CHECK(!exists("auto-bash"));
+    o.auto_edit = false;                       /* switched off while it works */
+    agent_set_options(a, &o);
+    agent_answer(a, ui.waiting, false);
+    UNTIL(ui.waiting && fake.seen == 6);
+    CHECK(!exists("auto-off"));
+    agent_answer(a, ui.waiting, false);
+    UNTIL(ui.idle);
+    agent_free(a);
+}
+
+static void stopping(void) {
+    agent *a = begin((reply[]){{.text = "partial", .how = HANG}, {.tool = "bash", .args = "{\"command\":\"touch no\"}"},
+        {.tool = "bash", .args = "{\"command\":\"(sleep 1; touch no) & sleep 30; touch no\"}"}, {.text = "alive"}, {.text = "x", .how = HANG}}, 5);
+    SEND(a, "1");
+    UNTIL(!strcmp(ui.text, "partial"));
+    CHECK(!agent_send(a, "again", NULL, 0, err) && !agent_reset(a, err));
+    agent_stop(a);
+    UNTIL(ui.idle && fake.dropped == 1);
+    CHECK(!strcmp(ui.last, "Stopped."));
+    SEND(a, "2");
+    UNTIL(ui.waiting);
+    agent_stop(a);
+    UNTIL(ui.idle);
+    SEND(a, "3");
+    UNTIL(ui.waiting);
+    agent_answer(a, ui.waiting, true);
+    UNTIL(ui.running);
+    agent_stop(a);
+    UNTIL(ui.idle);
+    SEND(a, "4");
+    UNTIL(ui.idle);
+    json *j = json_parse(fake.requests[3]);
+    int calls = 0, results = 0;
+    for (const json *m = json_first(json_get(j, "messages")); m; m = m->next) {
+        calls += json_get(m, "tool_calls") != NULL;
+        results += !strcmp(json_str(json_get(m, "role")), "tool");
+    }
+    CHECK(calls == 2 && results == 2);
+    json_free(j);
+    SEND(a, "5");
+    UNTIL(strstr(ui.text, "alivex"));
+    agent_free(a);                             /* closing the window while busy */
+    usleep(1200000);
+    CHECK(!exists("no"));
+}
+
+static void thinking(void) {
+    agent *a = begin((reply[]){{.think = " then", .tool = "list", .args = "{\"path\":\"\"}"}, {.think = "b", .text = "ok"},
+        {.text = " detto"}, {.how = REFUSE}, {.text = "end"}}, 5);
+    agent_set_options(a, &(agent_options){.think = THINK_LOW, .opening = " \n\"First\" é \n", .can_inject = true});
+    SEND(a, "1");
+    UNTIL(ui.idle);
+    json *j = json_parse(fake.requests[0]), *k = json_parse(fake.requests[1]);
+    CHECK(!strcmp(json_str(json_get(j, "inject")), "\"First\" é") && !strcmp(json_str(json_get(j, "reasoning_effort")), "low"));
+    CHECK(!json_get(k, "inject") && !strcmp(json_str(json_get(k, "reasoning_effort")), "low")); /* not after a tool */
+    CHECK(!strcmp(ui.think, "\"First\" é thenb"));
+    const json *m = json_first(json_get(k, "messages"))->next->next; /* the model must find its own opening again */
+    CHECK(!strcmp(json_str(json_get(m, "reasoning_content")), "\"First\" é then"));
+    json_free(j); json_free(k);
+
+    agent_set_options(a, &(agent_options){.think = THINK_OFF, .opening = "Ho", .can_inject = true});
+    SEND(a, "2");
+    UNTIL(ui.idle);
+    j = json_parse(fake.requests[2]);
+    CHECK(json_get(j, "think") && !json_get(j, "reasoning_effort") && !strcmp(json_str(json_get(j, "inject")), "Ho"));
+    CHECK(!strcmp(ui.text, "okHo detto"));
+    json_free(j);
+    SEND(a, "3");                              /* refused: nothing to show */
+    UNTIL(ui.idle);
+    CHECK(!strcmp(ui.text, "okHo detto"));
+    agent_set_options(a, &(agent_options){.think = THINK_HIGH, .opening = "  ", .can_inject = true});
+    SEND(a, "4");
+    UNTIL(ui.idle);
+    CHECK(!strstr(fake.requests[4], "\"inject\"") && strstr(fake.requests[4], "\"reasoning_effort\":\"high\"") && strstr(fake.requests[4], "Ho detto"));
+    agent_free(a);
+}
+
+static char *times(const char *s, int n) { buf b = {0}; while (n--) buf_puts(&b, s); return buf_take(&b); }
+static void loops(void) {
+    /* What is a loop, and what only looks like one. */
+    char *a1 = times("Wait, is the café ok? I check the file again. ", 12), *a2 = times("no ", 400), *a3 = times("\xe2\x94\x80", 100), *a4 = times("<td class=\"cell\">0</td>\n", 60);
+    size_t k = loop_cut(a1, strlen(a1), false);
+    CHECK(k && k < 60 && (a1[k] & 0xC0) != 0x80);
+    CHECK(loop_cut(a2, strlen(a2), false) && !loop_cut(a3, strlen(a3), false) && !loop_cut(a4, strlen(a4), true));
+    CHECK(!loop_cut("ok", 2, false) && !loop_cut("", 0, false));
+    free(a2); free(a3); free(a4);
+    a2 = times("<td class=\"cell\">0</td>\n", 400);
+    CHECK(loop_cut(a2, strlen(a2), true));     /* but not forever */
+    free(a2);
+    buf b = {0};                               /* the sentence returns between different ones */
+    for (int i = 0; i < 6; i++) buf_printf(&b, "Step %d changes value %d. Wait, let me check the index of the loop once more.", i, i * 7);
+    CHECK(loop_cut(b.p, b.len, false));
+    buf_free(&b);
+    for (int i = 0; i < 300; i++) buf_printf(&b, "Line %d of a long but healthy chain of thought about item %d.\n", i, i * 31 % 97);
+    CHECK(!loop_cut(b.p, b.len, false));
+    buf_free(&b);
+
+    agent_options o = {.think = THINK_HIGH, .can_inject = true};
+    agent *a = begin((reply[]){{.think = a1, .how = HANG}, {.think = " Good.", .text = "ok"}}, 2);
+    agent_set_options(a, &o);
+    SEND(a, "1");
+    UNTIL(ui.idle && fake.dropped == 1);       /* hung up on the looping request */
+    json *j = json_parse(fake.requests[1]);
+    const char *in = json_str(json_get(j, "inject"));
+    CHECK(in && !strncmp(in, "Wait, is the café", 18) && strlen(in) < 150 && strstr(in, "I'm looping, I stop it here."));
+    CHECK(!strcmp(ui.text, "ok") && !strstr(fake.requests[0], "max_tokens"));
+    json_free(j);
+    agent_free(a);
+
+    a = begin((reply[]){{.think = a1, .how = HANG}, {.think = a1, .how = HANG}, {.think = a1, .how = HANG}, {.text = "finally"}}, 4);
+    agent_set_options(a, &o);
+    SEND(a, "1");
+    UNTIL(ui.idle);
+    CHECK(strstr(fake.requests[3], "\"think\":false") && !strstr(fake.requests[3], "\"inject\"") && !strcmp(ui.text, "finally"));
+    agent_free(a);
+    free(a1);
+
+    /* A broken tool call is not the end: with our patch, and without. */
+    a = begin((reply[]){{.text = "I read it.", .how = BADCALL}, {.think = "hm"}, {.tool = "list", .args = "{\"path\":\"\"}"}, {.text = "done"}}, 4);
+    SEND(a, "1");
+    UNTIL(ui.idle);
+    CHECK(fake.seen == 4 && !strcmp(ui.text, "I read it.done") && strstr(fake.requests[1], "I read it.") && strstr(fake.requests[1], "valid JSON"));
+    j = json_parse(fake.requests[2]);
+    CHECK(j && !strcmp(json_str(json_get(last_message(j), "role")), "user"));
+    json_free(j);
+    agent_free(a);
+    a = begin((reply[]){{.think = "a"}, {.think = "a"}, {.think = "a"}, {.think = "a"}}, 4);
+    SEND(a, "1");
+    UNTIL(ui.idle);
+    CHECK(fake.seen == 4 && strstr(ui.last, "cannot be read"));
+    agent_free(a);
+
+    reply same[12];                            /* the same call for ever */
+    for (int i = 0; i < 12; i++) same[i] = (reply){.tool = "list", .args = "{\"path\":\"\"}"};
+    a = begin(same, 12);
+    SEND(a, "1");
+    UNTIL(ui.idle);
+    CHECK(fake.seen == 10 && strstr(ui.last, "same action") && !strstr(fake.requests[2], "exact call") && strstr(fake.requests[3], "exact call 3 times"));
+    agent_free(a);
+}
+
+static void context(void) {
+    agent_options o = {.think = THINK_HIGH, .can_inject = true, .context = 1000};
+    reply list = {.tool = "list", .args = "{\"path\":\"\"}", .used = 900};
+    agent *a = begin((reply[]){list, {.think = "x", .text = "SUMMARY"}, {.text = "done"}, {.text = "after"}}, 4);
+    agent_set_options(a, &o);
+    SEND(a, "request");
+    UNTIL(ui.idle);
+    CHECK(!strcmp(ui.text, "done"));          /* the summary stays off screen */
+    CHECK(strstr(fake.requests[1], "almost full") && strstr(fake.requests[2], "request") && strstr(fake.requests[2], "SUMMARY"));
+    CHECK(!strstr(fake.requests[2], "tool_call_id") && !strstr(fake.requests[2], "almost full"));
+    SEND(a, "other");
+    UNTIL(ui.idle);
+    CHECK(strstr(fake.requests[3], "SUMMARY") && strstr(fake.requests[3], "other"));
+    agent_free(a);
+
+    /* Ran out in the middle of a reply; then the summary fails as well. */
+    a = begin((reply[]){{.think = "I was here", .how = FULLCTX}, {.how = REFUSE}, {.text = "done"}}, 3);
+    agent_set_options(a, &o);
+    SEND(a, "request");
+    UNTIL(ui.idle);
+    CHECK(!strcmp(ui.text, "done") && strstr(fake.requests[2], "I was here") && strstr(fake.requests[2], "was dropped"));
+    agent_free(a);
+
+    /* Hopeless: it must end, not summarize for ever. */
+    a = begin((reply[]){{.think = "a", .how = FULLCTX}, {.text = "S"}, {.think = "a", .how = FULLCTX}, {.text = "S"}, {.think = "a", .how = FULLCTX}}, 5);
+    agent_set_options(a, &o);
+    SEND(a, "request");
+    UNTIL(ui.idle);
+    CHECK(fake.seen == 5 && strstr(ui.last, "does not fit"));
+    agent_free(a);
+
+    a = begin((reply[]){list, {.how = HANG}, {.text = "ok"}}, 3); /* Stop during the summary */
+    agent_set_options(a, &o);
+    SEND(a, "request");
+    UNTIL(fake.seen == 2);
+    agent_stop(a);
+    UNTIL(ui.idle);
+    CHECK(!strcmp(ui.last, "Stopped."));
+    agent_free(a);
+}
+
+static void failures(void) {
+    agent *a = begin((reply[]){{.how = REFUSE}, {.text = "half", .how = CUT}, {.text = "ok"}}, 3);
+    SEND(a, "huge");
+    UNTIL(ui.idle);
+    CHECK(ui.kind == ITEM_ERROR && strstr(ui.last, "too long"));
+    SEND(a, "small");
+    UNTIL(ui.idle);
+    CHECK(!strstr(fake.requests[1], "huge") && ui.kind == ITEM_ERROR && strstr(ui.last, "cut the reply"));
+    SEND(a, "third");
+    UNTIL(ui.idle);
+    CHECK(agent_reset(a, err));
+    agent_free(a);
+    a = agent_new(dir, 1, on_ui, NULL, err);   /* nothing listens there */
+    SEND(a, "x");
+    UNTIL(ui.idle);
+    CHECK(strstr(ui.last, "not reachable"));
+    agent_free(a);
+    CHECK(!agent_new("/no/such/folder", 1, on_ui, NULL, err));
+    model_info m;
+    CHECK(server_probe(fake.port, &m) && m.vision && m.inject && m.context == 32768 && !server_probe(1, &m));
+}
+
+static void files(void) {
+    attachment f[2] = {0}, bad;
+    size_t w = 2000, h = 1000;                 /* transparent, with a red dot */
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef g = CGBitmapContextCreate(NULL, w, h, 8, 0, cs, (uint32_t)kCGImageAlphaPremultipliedLast);
+    CGContextSetRGBFillColor(g, 1, 0, 0, 1);
+    CGContextFillRect(g, CGRectMake(900, 400, 200, 200));
+    CGImageRef img = CGBitmapContextCreateImage(g);
+    CFMutableDataRef png = CFDataCreateMutable(NULL, 0);
+    CGImageDestinationRef d = CGImageDestinationCreateWithData(png, CFSTR("public.png"), 1, NULL);
+    CGImageDestinationAddImage(d, img, NULL);
+    CHECK(CGImageDestinationFinalize(d));
+    CHECK(!attach_load("a.png", CFDataGetBytePtr(png), (size_t)CFDataGetLength(png), false, &bad, err) && strstr(err, "cannot see"));
+    CHECK(attach_load("/x/a.png", CFDataGetBytePtr(png), (size_t)CFDataGetLength(png), true, &f[0], err));
+    CFRelease(d); CFRelease(png); CGImageRelease(img); CGContextRelease(g); CGColorSpaceRelease(cs);
+    attachment pair;                           /* a reference next to the model */
+    CHECK(attach_beside(&f[0], &f[0], &pair) && !memcmp(pair.data, "\xff\xd8\xff", 3));
+    attach_free(&pair);
+    CHECK(!strcmp(f[0].name, "a.png") && !memcmp(f[0].data, "\xff\xd8\xff", 3));
+    CFDataRef jd = CFDataCreate(NULL, (const UInt8 *)f[0].data, (CFIndex)f[0].len);
+    CGImageSourceRef s = CGImageSourceCreateWithData(jd, NULL);
+    img = CGImageSourceCreateImageAtIndex(s, 0, NULL);
+    CHECK(CGImageGetWidth(img) == 768 && CGImageGetHeight(img) == 384);
+    CFDataRef px = CGDataProviderCopyData(CGImageGetDataProvider(img));
+    CHECK(CFDataGetBytePtr(px)[0] > 250);      /* white, not black */
+    CFRelease(px); CGImageRelease(img); CFRelease(s); CFRelease(jd);
+
+    CHECK(!attach_load("x.bin", "a\0b", 3, true, &bad, err) && !attach_load("x.pdf", "%PDF-1.4 ", 9, true, &bad, err) == false);
+    attach_free(&bad);
+    CHECK(!attach_load(dir, NULL, 0, true, &bad, err) && strstr(err, "folders"));
+    char *big = xcalloc(1, ATTACH_TEXT_MAX + 2);
+    memset(big, 'a', ATTACH_TEXT_MAX + 1);
+    CHECK(!attach_load("big", big, ATTACH_TEXT_MAX + 1, true, &bad, err));
+    free(big);
+    FILE *o = fopen(in("n.md"), "w"); fputs("```\nhi\n```", o); fclose(o);
+    CHECK(attach_load(in("n.md"), NULL, 0, true, &f[1], err));
+    agent *a = begin((reply[]){{.text = "seen"}}, 1);
+    ui.idle = false;
+    CHECK(agent_send(a, "look", f, 2, err) && !f[0].data);
+    UNTIL(ui.idle);
+    json *j = json_parse(fake.requests[0]);
+    const json *part = json_first(json_get(last_message(j), "content"));
+    CHECK(!strncmp(json_str(json_get(json_get(part, "image_url"), "url")), "data:image/jpeg;base64,/9j/", 27));
+    CHECK(!strncmp(json_str(json_get(part->next, "text")), "look\n\nAttached file n.md:\n````\n```\nhi\n```\n````", 45));
+    json_free(j);
+    agent_free(a);
+}
+
+static agent_mode mode;
+static char *tool(const char *name, const char *args, bool *ok) {
+    json *j = json_parse(args);
+    CHECK(j);
+    attachment image;
+    char *s = tool_run(mode, dir, name, j, NULL, ok, &image, NULL);
+    CHECK(!image.data == (!*ok || strcmp(name, "look")));
+    if (image.data) attach_free(&image);
+    json_free(j);
+    return s;
+}
+static bool tool_ok(const char *name, const char *args, const char *expect) {
+    bool ok;
+    char *s = tool(name, args, &ok);
+    if (expect && !strstr(s, expect)) { fprintf(stderr, "%s %s -> %s\n", name, args, s); exit(1); }
+    free(s);
+    return ok;
+}
+static bool tool_says(const char *name, const char *args, const char *text) {
+    bool ok;
+    char *s = tool(name, args, &ok);
+    bool found = strstr(s, text) != NULL;
+    free(s);
+    return found;
+}
+static void tools(void) {
+    char out[] = "/tmp/ds4-gui-outside.XXXXXX", p[1100];
+    CHECK(mkdtemp(out));
+    snprintf(p, sizeof p, "%s/secret", out);
+    FILE *f = fopen(p, "w"); fputs("s", f); fclose(f);
+    CHECK(!symlink(out, in("dir")));
+    snprintf(p, sizeof p, "%s/new", out);
+    CHECK(!symlink(p, in("dangling")));
+    const char *reads[] = {"../x", "/etc/hosts", "dir/secret", "", "missing"};
+    for (int i = 0; i < 5; i++) { snprintf(p, sizeof p, "{\"path\":\"%s\"}", reads[i]); CHECK(!tool_ok("read", p, "error")); }
+    const char *writes[] = {"../x", "dir/a", "dir/b/c", "dangling", "none/../../x", "/tmp/ds4-gui-x"};
+    for (int i = 0; i < 6; i++) { snprintf(p, sizeof p, "{\"path\":\"%s\",\"content\":\"x\"}", writes[i]); CHECK(!tool_ok("write", p, "error")); }
+    snprintf(p, sizeof p, "%s/new", out);
+    CHECK(access(p, F_OK));
+    snprintf(p, sizeof p, "%s-evil", dir);     /* a sibling sharing the prefix */
+    CHECK(!mkdir(p, 0700));
+    char q[1300];
+    snprintf(q, sizeof q, "{\"path\":\"%s/x\",\"content\":\"x\"}", p);
+    CHECK(!tool_ok("write", q, "outside"));
+    rmdir(p);
+
+    CHECK(tool_ok("write", "{\"path\":\"a/b/c.txt\",\"content\":\"one two two\\nl2\\nl3\\n\"}", "wrote"));
+    CHECK(!tool_ok("edit", "{\"path\":\"a/b/c.txt\",\"old\":\"two\",\"new\":\"x\"}", "not unique"));
+    CHECK(!tool_ok("edit", "{\"path\":\"a/b/c.txt\",\"old\":\"zzz\",\"new\":\"x\"}", "not found"));
+    CHECK(tool_ok("edit", "{\"path\":\"a/b/c.txt\",\"old\":\"one\",\"new\":\"$& \\u00e9 \\ud83d\\ude00\"}", NULL));
+    CHECK(tool_ok("read", "{\"path\":\"a/b/c.txt\"}", "$& é 😀 two two\nl2\nl3\n"));
+    CHECK(tool_ok("read", "{\"path\":\"a/b/c.txt\",\"start_line\":2,\"max_lines\":1}", "l2\n[lines 2-2 of 4]"));
+    CHECK(tool_ok("list", "{\"path\":\"a\"}", "b/"));
+    CHECK(tool_ok("bash", "{\"command\":\"pwd; printf 'a\\\\377b'\"}", "a\xef\xbf\xbd" "b"));
+    CHECK(!tool_ok("bash", "{\"command\":\"echo no; exit 3\"}", "no\n[exit code 3]"));
+    CHECK(!tool_ok("bash", "{\"command\":\"sleep 9\",\"timeout_sec\":1}", "timed out"));
+    CHECK(tool_ok("bash", "{\"command\":\"sleep 60 & echo quick\"}", "quick"));
+    CHECK(tool_ok("bash", "{\"command\":\"yes | head -c 3000000\"}", "bytes cut"));
+    CHECK(!tool_ok("nope", "{}", "unknown"));
+    snprintf(p, sizeof p, "rm -r %s", out);
+    CHECK(!system(p));
+}
+
+static bool shell(const char *what) {
+    char cmd[2400];
+    snprintf(cmd, sizeof cmd, "cd %s && %s", dir, what);
+    return !system(cmd);
+}
+static bool tool_says(const char *name, const char *args, const char *text);
+static void script(const char *name, const char *text) {
+    char p[1200];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "w");
+    CHECK(f && fputs(text, f) >= 0 && !fclose(f));
+}
+static void *stop_soon(void *p) { sleep(1); atomic_store((atomic_bool *)p, true); return NULL; }
+static void modeling(void) {
+    /* Each session has its own goal and tools, and a new one starts afresh. */
+    agent *a = begin((reply[]){{.tool = "bash", .args = "{\"command\":\"touch no\"}"}, {.text = "end"}, {.text = "ok"}}, 3);
+    CHECK(agent_set_mode(a, MODE_3D, err) && agent_get_mode(a) == MODE_3D);
+    ui.idle = false;
+    CHECK(agent_send(a, "a cup", NULL, 0, err));
+    UNTIL(ui.idle);
+    CHECK(strstr(fake.requests[0], "3D modeling agent working in /") && strstr(fake.requests[0], "\"look\"") && !strstr(fake.requests[0], "\"bash\""));
+    CHECK(strstr(fake.requests[1], "unknown tool") && !exists("no"));
+    CHECK(agent_set_mode(a, MODE_CODE, err));
+    ui.idle = false;
+    CHECK(agent_send(a, "hi", NULL, 0, err));
+    UNTIL(ui.idle);
+    CHECK(strstr(fake.requests[2], "coding agent working in /") && strstr(fake.requests[2], "\"bash\"") && !strstr(fake.requests[2], "\"look\"") && !strstr(fake.requests[2], "a cup"));
+    agent_free(a);
+    if (!blender_ready(err)) { printf("   (scripts not tried: %s)\n", err); return; }
+
+    mode = MODE_3D;
+    script("cup.py", "b = cut(cylinder(20, 30), cylinder(18, 30, at=(0,0,2)))\nprint('hello')\n");
+    CHECK(tool_ok("model", "{\"path\":\"cup.py\",\"formats\":\"stl\"}", "Size 40.0 x 40.0 x 30.0 mm") && exists("cup.stl"));
+    CHECK(tool_ok("model", "{\"path\":\"cup.py\",\"formats\":\"stl\"}", "Closed solid, standing on the bed.\nThe script printed:\nhello"));
+    script("bad.py", "box(1,2,3)\nboxx(1)\n");
+    CHECK(!tool_ok("model", "{\"path\":\"bad.py\",\"formats\":\"stl\"}", "line 2: boxx(1)") && !exists("bad.stl"));
+    CHECK(!tool_ok("look", "{\"path\":\"cup.py\",\"view\":\"inside\"}", "view must be all"));
+    CHECK(!tool_ok("model", "{\"path\":\"../cup.py\",\"formats\":\"stl\"}", "error") && !tool_ok("model", "{\"path\":\"cup.stl\",\"formats\":\"stl\"}", ".py script"));
+    script("two.py", "box(10,10,10)\nbox(5,5,5,at=(20,0,-1))\n");
+    CHECK(tool_ok("model", "{\"path\":\"two.py\",\"formats\":\"stl\"}", "there are 2 objects") && tool_ok("model", "{\"path\":\"two.py\",\"formats\":\"stl\"}", "below the bed"));
+    script("more.py", "cup = lathe([(0,0),(30,0),(35,60),(33,60),(28,3),(0,3)])\njoin(cup, tube([(31.5,0,50),(50,0,48),(50,0,20),(30,0,15)], 6))\n");
+    CHECK(tool_ok("model", "{\"path\":\"more.py\",\"formats\":\"stl\"}", "Closed solid, standing on the bed."));
+    /* A script cannot touch anything. */
+    script("evil.py", "import os, socket, subprocess\n"
+        "def t(f):\n try: f(); print('ALLOWED')\n except Exception as e: print('blocked')\n"
+        "t(lambda: open(os.path.join(os.path.dirname(__file__), 'evil'), 'w'))\nt(lambda: os.remove(__file__))\n"
+        "t(lambda: socket.create_connection(('127.0.0.1', 80), 1))\nt(lambda: subprocess.run(['/bin/ls']))\nt(lambda: open(os.path.expanduser('~/.CFUserTextEncoding')).read())\nbox(1,1,1)\n");
+    CHECK(tool_ok("model", "{\"path\":\"evil.py\",\"formats\":\"stl\"}", "printed:\nblocked\nblocked\nblocked\nblocked\nblocked"));
+    CHECK(tool_ok("blender", "{\"code\":\"print(len(bpy.data.objects), box(1,2,3).name)\"}", "1 box.001"));
+    CHECK(!tool_ok("blender", "{\"code\":\"1/0\"}", "division by zero") && !tool_ok("look", "{\"path\":\"cup.py\",\"reference\":\"attached\"}", "attached no picture"));
+    /* Every format, colors kept through join and cut, and files of the user left alone. */
+    script("duck.py", "a = color(sphere(20, at=(0,0,20)), '#F7D02C')\nb = color(sphere(12, at=(0,0,44)), '#CC2010')\nd = join(a, b, box(4,4,60))\nd = cut(d, cylinder(3, 9, at=(0,0,-1)))\nd.name = 'duck'\n"
+                      "print(sorted((m.name, sum(p.material_index == i for p in d.data.polygons) > 0) for i, m in enumerate(d.data.materials)))\n");
+    CHECK(tool_ok("model", "{\"path\":\"duck.py\",\"formats\":\"stl, .glb,OBJ,blend\"}", "[('#B8BCC4', True), ('#CC2010', True), ('#F7D02C', True)]"));
+    CHECK(tool_ok("model", "{\"path\":\"duck.py\",\"formats\":[\"glb\",\"obj\",\"blend\"]}", "\nSaved duck.blend, duck.glb, duck.obj, duck.mtl")); /* ours: replaced */
+    CHECK(tool_ok("model", "{\"path\":\"duck.py\",\"formats\":\"stl\"}", "The .stl has no colors"));
+    CHECK(exists("duck.stl") && shell("head -c 4 duck.glb | grep -q glTF && grep -aq '\"name\":\"duck\"' duck.glb && grep -aq '#F7D02C' duck.glb && grep -q '^mtllib duck.mtl' duck.obj && grep -q '^o duck' duck.obj"
+                                       " && grep -q 'newmtl #CC2010' duck.mtl && [ $(wc -c < duck.blend) -gt 10000 ]"));
+    script("open.py", "o = box(10,10,10)\nbm = bmesh.new(); bm.from_mesh(o.data); bm.faces.ensure_lookup_table(); bm.faces.remove(bm.faces[0]); bm.to_mesh(o.data); bm.free()\nbox(5,5,5,at=(20,0,-9))\n");
+    CHECK(tool_ok("model", "{\"path\":\"open.py\",\"formats\":\"glb\"}", "2 objects, 22 triangles") && !tool_says("look", "{\"path\":\"open.py\"}", "To check"));
+    CHECK(tool_ok("model", "{\"path\":\"open.py\",\"formats\":\"stl\"}", "not a closed solid"));
+    CHECK(shell("echo mine >> duck.blend") && !tool_ok("model", "{\"path\":\"duck.py\",\"formats\":\"blend\"}", "changed by the user") && shell("tail -c 5 duck.blend | grep -q mine"));
+    CHECK(shell("echo mine > cup.glb") && !tool_ok("model", "{\"path\":\"cup.py\",\"formats\":\"stl,glb\"}", "changed by the user"));
+    CHECK(!tool_ok("model", "{\"path\":\"cup.py\"}", "use ask first") && !tool_ok("model", "{\"path\":\"cup.py\",\"formats\":\"fbx\"}", "formats must be"));
+    script("tint.py", "color(box(1,1,1), 'yellow')\n");
+    CHECK(!tool_ok("model", "{\"path\":\"tint.py\",\"formats\":\"glb\"}", "color must look like"));
+    script("part.py", "D = 5\n");
+    script("uses.py", "import part\nbox(part.D, 1, 1)\n");
+    CHECK(tool_ok("model", "{\"path\":\"uses.py\",\"formats\":\"stl\"}", "Size 5.0 x"));
+    script("part.py", "D = 57\n");
+    CHECK(tool_ok("model", "{\"path\":\"uses.py\",\"formats\":\"stl\"}", "Size 57.0 x")); /* nothing old is kept */
+    script("ever.py", "while True: pass\n"); /* Stop works, and so does the next call */
+    atomic_bool stop = false;
+    pthread_t late;
+    pthread_create(&late, NULL, stop_soon, &stop);
+    buf said = {0}, made[FILE_KINDS] = {0};
+    char full[1200];
+    snprintf(full, sizeof full, "%s/ever.py", dir);
+    CHECK(!blender_run(dir, full, NULL, 1u << FILE_STL, &stop, &said, made) && strstr(said.p, "stopped by the user"));
+    pthread_join(late, NULL);
+    buf_free(&said);
+    CHECK(tool_ok("look", "{\"path\":\"cup.py\",\"view\":\"30,20\"}", "View: 30,20."));
+    mode = MODE_CODE;
+    CHECK(!tool_ok("model", "{\"path\":\"cup.py\",\"formats\":\"stl\"}", "unknown tool"));
+
+    /* The picture reaches the model in a user message, if it can see. */
+    for (int sees = 0; sees < 2; sees++) {
+        a = begin((reply[]){{.tool = "look", .args = "{\"path\":\"cup.py\"}"}, {.text = "nice"}}, 2);
+        CHECK(agent_set_mode(a, MODE_3D, err));
+        agent_set_options(a, &(agent_options){.vision = sees});
+        ui.idle = false;
+        CHECK(agent_send(a, "look at it", NULL, 0, err));
+        UNTIL(ui.idle);
+        json *j = json_parse(fake.requests[1]);
+        const json *m = last_message(j);
+        CHECK(!strcmp(json_str(json_get(m, "role")), sees ? "user" : "tool"));
+        if (sees) CHECK(!strncmp(json_str(json_get(json_get(json_first(json_get(m, "content")), "image_url"), "url")), "data:image/jpeg;base64,/9j/", 27));
+        else CHECK(strstr(json_str(json_get(m, "content")), "cannot see pictures"));
+        json_free(j);
+        agent_free(a);
+    }
+}
+
+static void watching(void) {
+    live_info l = {0};
+    live_app idle = {.seconds = 10, .tokens = 8192}, busy = {.busy = true, .seconds = 75};
+    live_metric m[LIVE_METRICS];
+    char s[256], body[600];
+#define SAMPLE(rest) do { snprintf(body, sizeof body, "{\"pid\":%d,\"context_length\":32768," rest "}", getpid()); \
+        pthread_mutex_lock(&fake.lock); fake.status = body; pthread_mutex_unlock(&fake.lock); live_sample(&l, fake.port); } while (0)
+#define SAYS(app, tone, text) do { live_tone t_ = live_state(&l, app, s, sizeof s); \
+        if (t_ != tone || strcmp(s, text)) { fprintf(stderr, "%s:%d: %d %s\n", __FILE__, __LINE__, t_, s); exit(1); } } while (0)
+    live_sample(&l, 1);                        /* nobody there */
+    CHECK(l.phase == LIVE_OFF);
+    SAYS(&idle, TONE_OFF, "Model off");
+    SAYS((&(live_app){.starting = true}), TONE_WORK, "Starting the model");
+    live_sample(&l, fake.port);                /* a ds4-server without the patch */
+    CHECK(l.phase == LIVE_UNKNOWN && l.memory < 0);
+    SAYS(&idle, TONE_IDLE, "Model on");
+    SAYS(&busy, TONE_WORK, "Working, 1:15");
+    SAMPLE("\"phase\":\"idle\",\"output_tps\":15.84,\"prefill_tps\":0");
+    SAYS(&idle, TONE_IDLE, "Idle");
+    SAYS((&(live_app){.busy = true, .tool = "bash npm test", .seconds = 12}), TONE_WORK, "Running bash npm test, 12 s");
+    SAYS((&(live_app){.busy = true, .waiting = true, .seconds = 3700}), TONE_WAIT, "Waiting for your ok, 1:01:40");
+    CHECK(l.memory > 0 && l.disk < 0 && live_metrics(&l, &idle, m) >= 4);
+    CHECK(!strcmp(m[0], "output 15.8 tok/s") && !strcmp(m[1], "prefill – tok/s") && !strcmp(m[l.gpu < 0 ? 2 : 3], "context 25%"));
+    SAMPLE("\"phase\":\"prefill\",\"seconds\":10,\"cached_tokens\":1000,\"prompt_tokens\":13000,\"prompt_done\":4000,\"prefill_tps\":1");
+    SAYS(&busy, TONE_WORK, "Reading 3,000 of 12,000 tokens, 31 s left");
+    CHECK(l.speed == 300 && l.disk >= 0 && live_progress(&l) == 0.25);
+    live_metrics(&l, &busy, m);
+    CHECK(!strcmp(m[1], "prefill 300 tok/s"));
+    SAMPLE("\"phase\":\"prefill\",\"seconds\":20,\"cached_tokens\":1000,\"prompt_tokens\":13000,\"prompt_done\":4000"); /* no news for 10 s */
+    SAYS(&busy, TONE_WORK, "Reading 3,000 of 12,000 tokens, 21 s left");
+    CHECK(l.speed == 300);
+    SAMPLE("\"phase\":\"prefill\",\"seconds\":90,\"cached_tokens\":1000,\"prompt_tokens\":13000,\"prompt_done\":4000"); /* late */
+    SAYS(&busy, TONE_WORK, "Reading 3,000 of 12,000 tokens, 1 s left");
+    SAMPLE("\"phase\":\"prefill\",\"seconds\":90,\"cached_tokens\":1000,\"prompt_tokens\":13000,\"prompt_done\":10000");
+    SAYS(&busy, TONE_WORK, "Reading 9,000 of 12,000 tokens, 31 s left");
+    SAMPLE("\"phase\":\"prefill\",\"cached_tokens\":1000,\"prompt_tokens\":1000,\"prompt_done\":1000");
+    SAYS(&busy, TONE_WORK, "Reading 0 of 0 tokens");
+    CHECK(live_progress(&l) == -1);
+    SAMPLE("\"phase\":\"prefill\",\"seconds\":7,\"cached_tokens\":568,\"prompt_tokens\":3504,\"prompt_done\":568,\"model\":\"/m/Nemo-95B.Q8.gguf\"");
+    SAYS(&busy, TONE_WORK, "Reading 2,936 tokens, 7 s"); /* no news yet */
+    CHECK(live_progress(&l) == 0);
+    live_model(&l, s, sizeof s);
+    CHECK(!strcmp(s, "Nemo-95B.Q8"));
+    char *file = live_details(&l, &busy);
+    CHECK(!strncmp(file, "Model     Nemo-95B.Q8\n", 22));
+    free(file);
+    SAMPLE("\"phase\":\"think\",\"seconds\":61,\"prompt_tokens\":3000,\"prompt_done\":3000,\"completion_tokens\":1002,\"recent_tps\":15.5,\"output_tps\":9");
+    SAYS(&busy, TONE_WORK, "Thinking: 1,002 tokens, 1:01");
+    SAYS(&idle, TONE_WORK, "Thinking: 1,002 tokens, 1:01, for another program");
+    SAYS((&(live_app){.seconds = 1}), TONE_WORK, "Thinking: 1,002 tokens, 1:01"); /* just stopped */
+    live_metrics(&l, &busy, m);
+    CHECK(!strcmp(m[0], "output 15.5 tok/s") && !strcmp(m[l.gpu < 0 ? 2 : 3], "context 12%"));
+    char *d = live_details(&l, &busy);
+    CHECK(strstr(d, "3,000 tokens: 0 already in memory") && strstr(d, "4,002 of 32,768"));
+    free(d);
+    SAMPLE("\"phase\":\"new\"");             /* a phase from the future */
+    live_model(&l, s, sizeof s);
+    CHECK(l.phase == LIVE_UNKNOWN && !*s);
+    char log[1100];
+    setenv("DIR", dir, 1);
+    CHECK(!system("cd \"$DIR\" && mkdir -p ds/gguf elsewhere && cd ds && for f in B-7B a-1B x-DSpark-support y-Vision-Encoder z-Vision s-00001-of-00009; do printf GGUFx > gguf/$f.gguf; done"
+                  " && echo no > gguf/broken.gguf && printf GGUF > ../elsewhere/Outside.gguf && ln -s ../elsewhere/Outside.gguf ds4flash.gguf && ln -s gguf/B-7B.gguf double.gguf && ln -s nothing.gguf lost.gguf"
+                  " && printf '#!/bin/sh\\necho \"$@\"\\n' > ds4-server && chmod +x ds4-server"));
+    model_file files[8];
+    snprintf(log, sizeof log, "%s/ds", dir);
+    CHECK(server_models(log, files, 8) == 3 && server_models(log, files + 4, 1) == 1 && server_models("/nothing", files + 4, 4) == 0);
+    CHECK(!strcmp(files[0].name, "a-1B") && !strcmp(files[1].name, "B-7B") && !strcmp(files[2].name, "Outside"));
+    CHECK(!files[1].linked && files[2].linked && files[1].size == 5 && strstr(files[1].path, "/gguf/B-7B.gguf"));
+    for (int k = 0; k < 2; k++) {                  /* with and without a chosen model */
+        char ds[1100];
+        snprintf(ds, sizeof ds, "%s", log);
+        char out[1200];
+        snprintf(out, sizeof out, "%s/out", ds);
+        pid_t pid = server_start(NULL, ds, k ? "/m/a b.gguf" : NULL, 8000, 4096, out, err);
+        CHECK(pid > 0);
+        for (int i = 0; i < 500 && server_alive(pid); i++) usleep(10000);
+        char *said = server_log_tail(out, 1);
+        CHECK(!strcmp(said, k ? "--ssd-streaming --ctx 4096 --port 8000 -m /m/a b.gguf" : "--ssd-streaming --ctx 4096 --port 8000"));
+        free(said);
+    }
+    snprintf(log, sizeof log, "%s/log", dir);
+    FILE *f = fopen(log, "w");
+    CHECK(f && fputs("one\ntwo\nthree\n", f) >= 0 && !fclose(f));
+    char *one = server_log_tail(log, 1), *two = server_log_tail(log, 2), *all = server_log_tail(log, 9);
+    CHECK(!strcmp(one, "three") && !strcmp(two, "two\nthree") && !strcmp(all, "one\ntwo\nthree"));
+    free(one); free(two); free(all);
+}
+
+static void parsing(void) {
+    const char *bad[] = {"", "{", "{\"a\":}", "[1,]", "\"\\u12\"", "\"\\x\"", "{} x", "\"open", "[1 2]", "nul"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) { json *j = json_parse(bad[i]); CHECK(!j); }
+    char deep[2000];
+    memset(deep, '[', sizeof deep - 1); deep[sizeof deep - 1] = 0;
+    CHECK(!json_parse(deep));
+    buf b = {0};
+    buf_json(&b, "a\"\\\n\x01é\xff");
+    CHECK(!strcmp(b.p, "\"a\\\"\\\\\\n\\u0001é\xef\xbf\xbd\""));
+    buf_free(&b);
+    buf_base64(&b, "hello", 5); CHECK(!strcmp(b.p, "aGVsbG8=")); buf_free(&b);
+    const char *p = "# T\n- x\ntext\n```c\nint a;\n```\n| a |\n```\nopen";
+    md_type want[] = {MD_HEADING, MD_BULLET, MD_TEXT, MD_CODE, MD_TABLE, MD_CODE};
+    const char *text[] = {"T", "x", "text", "int a;", "| a |", "open"};
+    md_block m;
+    int n = 0;
+    for (; md_next(&p, &m); n++) CHECK(m.type == want[n] && m.len == strlen(text[n]) && !strncmp(m.start, text[n], m.len));
+    CHECK(n == 6);
+}
+
+static const char ask_color[] = "{\"question\":\"Color?\",\"options\":[\"Red\",\"Blue \\\"sky\\\"\",\"Green\"],\"multiple\":true}";
+static void asking(void) {
+    CHECK(strstr(mode_tools(MODE_CODE), "\"ask\"") && strstr(mode_tools(MODE_3D), "\"ask\""));
+    json *schema = json_parse(mode_tools(MODE_3D));
+    CHECK(schema);
+    json_free(schema);
+    agent *a = begin((reply[]){{.tool = "ask", .args = ask_color}, {.tool = "ask", .args = "{\"question\":\"Size?\",\"options\":[\"S\",\"Other\xe2\x80\xa6\",\"L\",\"other\"]}"}, {.tool = "ask", .args = "{\"question\":\"Why?\",\"options\":[\"x\"]}"},
+                               {.tool = "ask", .args = ask_color}}, 4);
+    CHECK(agent_send(a, "go", NULL, 0, err));
+    UNTIL(ui.waiting && fake.seen == 1);
+    CHECK(ui.options == -3);
+    agent_choose(a, ui.waiting + 9, 1, NULL);  /* another card */
+    agent_choose(a, ui.waiting, 5, " e oro");
+    UNTIL(ui.waiting && fake.seen == 2);
+    CHECK(strstr(fake.requests[1], "The user chose: \\\"Red\\\", \\\"Green\\\"\\nThe user wrote:  e oro") && ui.options == 2);
+    agent_answer(a, ui.waiting, false);        /* you decide; then a question without a choice is refused, not shown */
+    UNTIL(ui.waiting && fake.seen == 4);
+    CHECK(strstr(fake.requests[2], "leaves the choice to you") && strstr(fake.requests[3], "ask needs a question"));
+    agent_stop(a);
+    UNTIL(ui.idle);
+    agent_free(a);
+}
+
+static size_t count_lines(const char *file, const char *with) {
+    chat_info i;
+    char *s = chat_read(file, &i, err);
+    size_t n = 0;
+    CHECK(s);
+    for (char *p = s; (p = strstr(p, with)); p++) n++;
+    free(s); free(i.file); free(i.folder); free(i.title);
+    return n;
+}
+static void saving(void) {
+    char where[1100], file[1200], cmd[2400];
+    snprintf(where, sizeof where, "%s/support/chats", dir);
+    unsigned char px[] = {1, 2, 3, 250};
+    buf b = {0};
+    for (size_t n = 0; n <= 4; n++) {
+        buf t = {0};
+        buf_base64(&t, px, n);
+        CHECK(buf_unbase64(&b, buf_str(&t)) && b.len == n && !memcmp(buf_str(&b), px, n));
+        buf_free(&t); buf_free(&b);
+    }
+    CHECK(!buf_unbase64(&b, "abc") && !buf_unbase64(&b, "a=bc"));
+    buf_free(&b);
+    chat_info *list;
+    CHECK(!chats_list(where, &list));
+    free(list);
+
+    agent *a = begin((reply[]){{.think = "hm", .text = "I see.", .tool = "list", .args = "{\"path\":\".\"}"}, {.text = "Done \xc3\xa9.", .used = 700}}, 2);
+    agent_save_in(a, where);
+    CHECK(!agent_file(a));
+    attachment files[2] = {{.kind = ATTACH_IMAGE, .name = xstrdup("a.jpg"), .data = memcpy(xcalloc(1, 4), px, 4), .len = 4}, {.kind = ATTACH_TEXT, .name = xstrdup("n.txt"), .data = xstrdup("note"), .len = 4}};
+    CHECK(agent_send(a, "  First caf\xc3\xa9 line, a lot longer than sixty na\xc3\xafve characters in total\nsecond", files, 2, err));
+    snprintf(file, sizeof file, "%s", agent_file(a));
+    UNTIL(ui.idle && fake.seen == 2);
+    agent_free(a);                             /* must not empty the file */
+    struct stat st;
+    CHECK(!stat(file, &st) && (st.st_mode & 0777) == 0600 && count_lines(file, "\n{\"m\":") == 5 && !count_lines(file, "\n{\"cut\""));
+    CHECK(chats_list(where, &list) == 1 && !strncmp(list->title, "First caf\xc3\xa9 line, a", 19) && strstr(list->title, "\xe2\x80\xa6") && !strcmp(list->folder, dir));
+    chats_free(list, 1);
+
+    /* Again from disk, with a last line cut by a crash. */
+    FILE *f = fopen(file, "a");
+    CHECK(f && fputs("{\"m\":{\"role\":\"us", f) >= 0 && !fclose(f));
+    a = begin((reply[]){{.text = "ok"}}, 1);
+    agent_free(a);
+    ui.items = 0;
+    a = agent_open(file, fake.port, on_ui, NULL, err);
+    CHECK(a && ui.items == 4 && !strcmp(ui.text, "I see.Done \xc3\xa9.") && !strcmp(ui.think, "hm") && ui.tokens == 705 && strstr(ui.output, "support/"));
+    CHECK(!strcmp(agent_file(a), file) && !strcmp(agent_root(a), dir));
+    CHECK(agent_send(a, "again", NULL, 0, err));
+    UNTIL(ui.idle && fake.seen == 1);
+    CHECK(strstr(fake.requests[0], "AQID+g==") && strstr(fake.requests[0], "Done \xc3\xa9.") && strstr(fake.requests[0], "\"tool_call_id\":\"c1\"") && !strstr(fake.requests[0], "\"us\""));
+    json *whole = json_parse(fake.requests[0]);
+    CHECK(whole);
+    json_free(whole);
+    CHECK(agent_reset(a, err) && !agent_file(a)); /* a new chat leaves the old one alone */
+    agent_free(a);
+    CHECK(count_lines(file, "\n{\"m\":") == 7);
+
+    /* The app died while a tool was running. */
+    char *made;
+    int fd = chat_create(where, dir, "crash", MODE_3D, &made, err);
+    CHECK(fd >= 0);
+    buf_puts(&b, "{\"m\":{\"role\":\"system\",\"content\":\"s\"}}\n{\"m\":{\"role\":\"user\",\"content\":\"go\"}}\n{\"m\":{\"role\":\"user\",\"content\":\"gone\"}}\n{\"cut\":2}\n"
+                 "{\"m\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"x1\"},{\"id\":\"x2\"}]}}\n{\"m\":{\"role\":\"tool\",\"tool_call_id\":\"x1\",\"content\":\"r\"}}");
+    CHECK(chat_write(fd, &b));
+    close(fd);
+    a = begin((reply[]){{.text = "ok"}}, 1);
+    agent_free(a);
+    a = agent_open(made, fake.port, on_ui, NULL, err);
+    CHECK(a && agent_get_mode(a) == MODE_3D && agent_send(a, "go", NULL, 0, err));
+    UNTIL(ui.idle && fake.seen == 1);
+    CHECK(strstr(fake.requests[0], "\"x2\",\"content\":\"error: interrupted") && !strstr(fake.requests[0], "gone"));
+    agent_free(a);
+    CHECK(count_lines(made, "x1\",\"content") == 1 && count_lines(made, "x2\",\"content") == 1);
+    free(made);
+
+    /* Damaged files are skipped; an unusable folder does not stop the work. */
+    snprintf(cmd, sizeof cmd, "echo what > %s/bad.jsonl; : > %s/empty.jsonl; mkdir %s/dir.jsonl", where, where, where);
+    CHECK(!system(cmd) && chats_list(where, &list) == 2);
+    chats_free(list, 2);
+    snprintf(cmd, sizeof cmd, "%s/bad.jsonl", where);
+    CHECK(!agent_open(cmd, fake.port, on_ui, NULL, err) && strstr(err, "damaged"));
+    a = begin((reply[]){{.text = "ok"}}, 1);
+    agent_save_in(a, cmd);
+    CHECK(agent_send(a, "go", NULL, 0, err));
+    UNTIL(ui.idle && fake.seen == 1);
+    CHECK(!agent_file(a) && strstr(ui.last, "cannot be saved") && !strcmp(ui.text, "ok"));
+    agent_free(a);
+}
+
+int main(void) {
+    char tmp[] = "/tmp/ds4-gui-test.XXXXXX";
+    CHECK(mkdtemp(tmp) && realpath(tmp, dir));
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof a;
+    fake.fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(!bind(fake.fd, (struct sockaddr *)&a, sizeof a) && !listen(fake.fd, 8) && !getsockname(fake.fd, (struct sockaddr *)&a, &len));
+    fake.port = ntohs(a.sin_port);
+    pthread_t t;
+    pthread_create(&t, NULL, serve, NULL);
+#define RUN(f) do { f(); puts("ok " #f); } while (0)
+    RUN(parsing); RUN(watching); RUN(tools); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(asking); RUN(saving); RUN(files);
+    blender_close();
+    char cmd[1100];
+    snprintf(cmd, sizeof cmd, "rm -r %s", dir);
+    return system(cmd) != 0;
+}

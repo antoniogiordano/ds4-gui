@@ -1,0 +1,203 @@
+# ds4-gui
+
+Mac app that turns a model running on your own computer into an agent that works on a project folder.
+
+It is a separate project, not a fork of [ds4](https://github.com/antirez/ds4) by antirez and not
+affiliated with it: ds4-server runs the model, this app is the client, with the agent loop, the tools and the window. You download
+ds4 on its own and it is never changed; this repository holds none of its source, only the small patches in `patch/`.
+
+- `core/`: all the logic, in C (network, agent loop, tools, permissions, attachments, starting ds4-server).
+- `ui/main.m`: only the window, in Objective-C. It includes the C headers and calls the functions directly.
+- `patch/`: three small changes to ds4-server: `inject` (we begin the reasoning), `GET /v1/status` (what it is doing) and
+  clearer errors for tool calls it cannot read.
+- `test/`: tests with a fake ds4-server, no model needed.
+- `docs/modes.md`: how to change a session's instructions and tools, or add a new one.
+
+## Install
+
+You need a Mac with Apple Silicon, macOS 14 or later, and Apple's command line tools (`xcode-select --install`).
+
+1. Put this project and [ds4](https://github.com/antirez/ds4), which runs the model, in the same folder. The ds4 folder must be
+   called `ds4`:
+
+       git clone https://github.com/antirez/ds4.git
+       git clone https://github.com/antoniogiordano/ds4-gui.git
+
+2. Download a model with the script of ds4. It also makes the link `ds4flash.gguf`, the model the app loads at first:
+
+       cd ds4
+       ./download_model.sh mistral5-nano-tq2
+
+   | Memory of the Mac | Mistral 5 Nano | Download |
+   |---|---|---|
+   | 32 GB | `mistral5-nano-tq2` | 34 GB |
+   | 64 GB | `mistral5-nano-balanced` | 45 GB |
+   | 128 GB | `mistral5-nano-best` | 54 GB |
+
+   The first is the one this app was developed with, on a 32 GB MacBook Pro M5: it does not fit in memory, so part of it is read
+   from the SSD while it works. The other two are the advice of ds4 and were not tried here. They all see pictures.
+   `./download_model.sh` alone lists the other models.
+
+3. Build and open the app:
+
+       cd ../ds4-gui
+       make
+       open ds4-gui.app
+
+`make` builds everything: there is no need to build ds4 first, and its folder is never changed. It copies the ds4 source to
+`build/ds4`, applies `patch/`, builds ds4-server and puts it inside `ds4-gui.app` with the interface. If ds4 is elsewhere:
+`make DS4=/path/to/ds4`.
+
+The first time, the app asks for the project folder the model will work in, and macOS may ask to let it read your folders.
+The app is signed only for the Mac that built it: on another Mac, build it there.
+
+3D Modeling also needs [Blender](https://www.blender.org) in Applications (tried with 5.2) and [uv](https://docs.astral.sh/uv/),
+then once:
+
+    uvx mcp-for-blender install-addon
+
+To update: `git pull` in both folders, then `make` here. If `make` stops at `patch`, ds4 changed the lines we modify: go back to
+a ds4 that works (the last one tried is `f2593ef`) and open an issue.
+
+## The model server
+
+You do not have to configure it. The app talks to ds4-server over HTTP, only inside your Mac. When it opens:
+
+1. if a ds4-server already answers on port 8000, it uses that one and leaves it running on quit;
+2. otherwise it starts its own, inside the ds4 folder, and stops it on quit.
+
+It looks for the ds4 folder in `DS4_DIR`, then the one chosen in the Model menu, then `ds4` next to this project, then
+`~/Documents/ds4`. It starts the server with:
+
+| Option | Value | Change it with |
+|---|---|---|
+| `--port` | 8000 | `DS4_PORT` |
+| `--ctx` | 32768, how many tokens the model can keep in mind | `DS4_CTX` |
+| `-m` | `ds4flash.gguf` | the Model menu |
+| `--ssd-streaming` | always on: reads from the SSD what does not fit in memory | your own server, below |
+
+The variables are read when the app starts:
+
+    open --env DS4_CTX=65536 ds4-gui.app
+
+For any other option, start the server yourself, from the ds4 folder, before the app. Use the one inside the app: a plain
+ds4-server works too, but without the live speeds and the text that opens the reasoning. For example, without SSD streaming, when
+the model fits in memory:
+
+    cd ../ds4
+    ../ds4-gui/ds4-gui.app/Contents/MacOS/ds4-server --ctx 65536 --port 8000
+
+`ds4-server --help` lists the options. The log of the server started by the app is `~/Library/Logs/ds4-gui/ds4-server.log`.
+
+## Chats
+
+Every chat is saved from its first message and listed on the left, by project folder, the most recent first. Click one to go
+on with it; the + next to a folder starts a new one there; right click to move one to the Trash. The model reads a reopened
+chat again with the next message. ⌃⌘S, or the button at the top, hides the list; in a narrow window it folds away by itself.
+
+The model works on one chat at a time, but you can open the others meanwhile. The dot next to a chat: green working, orange
+waiting for you, blue finished while you were elsewhere. Files: `~/Library/Application Support/ds4-gui/chats`, readable only
+by your user, with the pictures inside; nothing is sent anywhere.
+
+## Sessions
+
+On the empty screen choose what the session is for. Each one has its own instructions and tools; `list`, `read`, `write`,
+`edit` and `ask` are in all of them. Once the chat has started the choice is fixed: New Chat to change it.
+
+`ask` is a question for you, with options to pick, one or more, and always room for your own answer. "You Decide" leaves the
+choice to the model.
+
+- **Code**: adds `bash`.
+- **3D Modeling**: the model is described by a Python script for Blender (millimeters). If you do not say what it is for, it asks, because
+  that decides the files and how it is built: `.stl` to print (one closed solid, no colors), `.blend` to go on in Blender, `.glb` for
+  web, games and renders, `.obj` (with its `.mtl`) for other programs. No `bash`. Adds:
+  - `model`: builds the script, measures it, says what is wrong, saves the chosen formats next to it. A
+    `.blend`, `.glb` or `.obj` that you made or changed is never replaced;
+  - `look`: a picture from any angle, shown in the chat and given to the model if it can see. With `reference` it puts the
+    last picture you attached, or an image of the project, next to the model to compare them;
+  - `blender`: Python in the open scene, to inspect or try things.
+
+3D Modeling opens a Blender window that you can watch, and drives it through its MCP server, `mcp-for-blender`. It uses a port of its own, so a Blender of yours can stay
+open. Every `model` and `look` rebuilds the scene from the script: changes made by hand in that window are lost.
+To work by hand, open the saved `.blend` in your own Blender.
+
+Both programs run in a macOS sandbox. Blender can read the project but no other file in your home, writes only to a temporary
+folder, and cannot use the network or start programs. The MCP server can only reach that Blender: its telemetry, downloads and
+paid cloud tools are cut off. `core/mcp.c` is a general MCP client; `core/blender.py` holds the ready-made functions (`box`,
+`lathe`, `tube`, `cut`, `join`, `color`...). To change these sessions or add one: [docs/modes.md](docs/modes.md).
+
+## Permissions
+
+`list` and `read` run by themselves and stay inside the project. `write` and `edit` change project files without asking
+(can be turned off in the settings), except those in `.git`. `model` follows the same setting; `look` and `blender` never ask. `bash` always asks. `bash` runs with the permissions of your
+user and can leave the project: read the command before allowing it.
+
+Settings (⌘,): reasoning off, low or high, and a text the model starts its reasoning with (or its reply, when off).
+Full screen: ⌃⌘F or the green button.
+
+No token or step limits: it works until it is done or you press Stop. When the context is 70% full the model summarizes
+and goes on. If the reasoning repeats itself, the app cuts it back to the first copy, adds "I'm looping, I stop it here"
+and lets it go on; after two attempts it answers without reasoning. Ten identical calls in a row stop the work.
+
+Bottom bar: state (idle, reading, thinking, writing, running, waiting for you), output and prefill speed, GPU, context,
+RAM and disk reads. When idle, the speeds are the last measured. ⌘D or the arrow at the right: details and ds4-server log.
+
+Under the title is the file of the loaded model. To change it: Model menu, which lists the files in the ds4 folder and in
+its `gguf/`; the server restarts and the chat stays. At first the link `ds4flash.gguf` decides, which `download_model.sh`
+points to the downloaded model; the app never changes it.
+
+## Tests
+
+    make -j4 -k test
+
+They use a fake ds4-server, so no model is needed. The 3D ones need Blender and its MCP server.
+
+## Proposals
+
+Nothing in this section exists yet. Ideas and pull requests are welcome.
+
+**Ready-made harnesses.** A harness is what turns a model into an agent for one job: instructions, tools and MCP servers. Today
+the two we have, Code and 3D Modeling, are written in C. The idea is a `harnesses/` folder in this repository, one folder each,
+that the app reads when it opens, so that adding one takes no C and no rebuild:
+
+    harnesses/python/
+      harness.json     name, icon, what it extends, tools, MCP servers
+      prompt.md        instructions, added to those of the one it extends
+
+```json
+{
+  "name": "Python",
+  "extends": "code",
+  "tools": [
+    { "name": "test", "description": "Run the tests of the project.", "command": "uv run --with pytest pytest -q", "approval": "ask" }
+  ],
+  "mcp": [
+    { "command": ["uvx", "some-mcp-server"], "tools": ["only", "these"] }
+  ]
+}
+```
+
+**Extending.** A harness starts from another one and adds to it: Python takes everything from Code, then its own instructions and
+tools. A project could add its own on top, in the same way.
+
+| Harness | Extends | Would add |
+|---|---|---|
+| Python | Code | tests, linter and types as tools; `uv` for packages |
+| Next.js | Code | build and type check; a browser through MCP, to see the page and its errors |
+| Database | Code | PostgreSQL or MongoDB through MCP, read-only unless you allow more |
+| Data analysis | Python | tables and charts shown in the chat |
+| Printable parts | 3D Modeling | checks for overhangs and thin walls, screw and thread sizes |
+| Writing | the basic file tools | no commands, instructions on style |
+
+Rules we would like to keep:
+
+- **Few tools.** Every tool is text the model reads in each chat, and a local model gets slower and picks worse with many. So an
+  MCP server never brings all its tools: the harness lists the ones it needs.
+- **Permission first.** A harness can start programs. One that comes with a project must show what it would run and wait for a yes,
+  and its commands ask each time unless you decide otherwise.
+- **Proof that it helps.** Each one comes with a few tasks that a program can check without an AI, such as tests that must
+  pass, to compare it with the one it extends.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The patches in `patch/` contain lines of ds4, also MIT.

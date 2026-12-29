@@ -1,0 +1,13 @@
+--- a/ds4_server.c	2026-12-28 23:42:20
++++ b/ds4_server.c	2026-12-28 23:42:20
+@@ -14925,6 +14925,10 @@
+                 trace_event(s, trace_id,
+                             "invalid tool call returned as assistant text finish=%s",
+                             final_finish);
++                /* A stream hides the broken block: tell the client, or this
++                 * looks like a finished answer. */
++                if (j->req.stream && j->req.api == API_OPENAI && strcmp(final_finish, "length") && strcmp(final_finish, "error"))
++                    final_finish = "invalid_tool_call";
+             }
+         }
+         if (job_cancelled(j)) {

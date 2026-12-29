@@ -1,0 +1,188 @@
+--- a/ds4_server.c
++++ b/ds4_server.c
+@@ -10439,8 +10439,80 @@
+ 
+ static void server_inference_unlock(server *s) {
+     pthread_mutex_unlock(&s->inference_mu);
++}
++
++/* What the model is doing now, for GET /v1/status. With batched sessions the
++ * numbers are those of the request that moved last. */
++static struct {
++    pthread_mutex_t mu;
++    const char *phase;
++    int jobs;
++    int cached, prompt, done, generated;
++    double t0;                  /* start of the phase; decoding counts as one */
++    double window_t;            /* recent speed is measured over a second */
++    int window_generated;
++    double recent_tps, prefill_tps, output_tps; /* the last two outlive the request */
++    char model[PATH_MAX];       /* the file really loaded; set once, before the clients */
++} server_live = {.mu = PTHREAD_MUTEX_INITIALIZER, .phase = "idle"};
++
++static void server_live_job(int delta) {
++    pthread_mutex_lock(&server_live.mu);
++    server_live.jobs += delta;
++    server_live.phase = server_live.jobs > 0 ? "start" : "idle";
++    server_live.t0 = now_sec();
++    if (delta > 0)
++        server_live.cached = server_live.prompt = server_live.done = server_live.generated = 0;
++    pthread_mutex_unlock(&server_live.mu);
++}
++
++static void server_live_image(void) {
++    pthread_mutex_lock(&server_live.mu);
++    server_live.phase = "image";
++    server_live.t0 = now_sec();
++    pthread_mutex_unlock(&server_live.mu);
+ }
+ 
++static void server_live_prefill(int cached, int prompt, int done) {
++    pthread_mutex_lock(&server_live.mu);
++    if (strcmp(server_live.phase, "prefill")) {
++        server_live.phase = "prefill";
++        server_live.t0 = now_sec();
++    }
++    server_live.cached = cached;
++    server_live.prompt = prompt;
++    server_live.done = done < cached ? cached : done > prompt ? prompt : done;
++    server_live.generated = 0;
++    pthread_mutex_unlock(&server_live.mu);
++}
++
++static void server_live_decode(int prompt) {
++    pthread_mutex_lock(&server_live.mu);
++    const double now = now_sec();
++    const int read = prompt - server_live.cached;
++    if (!strcmp(server_live.phase, "prefill") && read >= 100 && now > server_live.t0) /* fewer say nothing */
++        server_live.prefill_tps = read / (now - server_live.t0);
++    server_live.phase = "text";
++    server_live.done = server_live.prompt = prompt;
++    server_live.generated = server_live.window_generated = 0;
++    server_live.t0 = server_live.window_t = now;
++    server_live.recent_tps = 0;
++    pthread_mutex_unlock(&server_live.mu);
++}
++
++static void server_live_token(int generated, bool thinking, bool tool) {
++    pthread_mutex_lock(&server_live.mu);
++    const double now = now_sec();
++    server_live.phase = tool ? "tool" : thinking ? "think" : "text";
++    server_live.generated = generated;
++    if (now - server_live.window_t >= 1.0) {
++        server_live.recent_tps = (generated - server_live.window_generated) / (now - server_live.window_t);
++        server_live.window_t = now;
++        server_live.window_generated = generated;
++    }
++    if (now > server_live.t0) server_live.output_tps = generated / (now - server_live.t0);
++    pthread_mutex_unlock(&server_live.mu);
++}
++
+ /* Do not copy megabytes of rows just to check the live prefix. */
+ static bool server_image_metadata(server *s, const server_image_input *input,
+                                   ds4_vision_embedding *meta) {
+@@ -10462,6 +10534,7 @@
+         server_log(DS4_LOG_KVCACHE, "ds4-server: vision embedding cache hit");
+         return true;
+     }
++    server_live_image();
+     if (!ds4_engine_vision_encode_memory(s->engine, input->encoded,
+                                          input->encoded_len, out, err, errlen))
+         return false;
+@@ -13037,6 +13110,7 @@
+ 
+     double now = now_sec();
+     server_prefill_keepalive(p, now);
++    server_live_prefill(p->cached_tokens, p->prompt_tokens, current);
+     if (is_display) return;
+     double elapsed = now - p->t0;
+     if (p->seen && current == p->last_current) {
+@@ -14047,6 +14121,7 @@
+                ctx_span,
+                req_flags[0] ? " " : "",
+                req_flags);
++    server_live_prefill(cached, prompt_tokens, cached);
+     ds4_session_set_progress(slot->session, server_progress_cb, &progress);
+     ds4_session_set_display_progress(slot->session, server_progress_cb, &progress);
+ 
+@@ -14271,6 +14346,7 @@
+     int stop_token = -1;
+     trace_event(s, trace_id, "prefill done; decode_max=%d ctx_room=%d", max_tokens, room);
+     const double decode_t0 = now_sec();
++    server_live_decode(prompt_tokens);
+     double last_decode_log_t = decode_t0;
+     int last_decode_log_completion = 0;
+     thinking_state thinking = thinking_state_from_prompt(&j->req);
+@@ -14394,6 +14470,7 @@
+             ds4_session_note_output(slot->session, token);
+             completion++;
+             kept++;
++            server_live_token(completion, thinking.inside, saw_tool_start && !saw_tool_end);
+ 
+             trace_piece(s, trace_id, piece, piece_len);
+             buf_append(&text, piece, piece_len);
+@@ -15112,7 +15189,9 @@
+     pthread_mutex_unlock(&s->model_mu);
+ 
+     ds4_session_set_cancel(slot->session, job_cancelled, j);
++    server_live_job(1);
+     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
++    server_live_job(-1);
+     ds4_session_set_cancel(slot->session, NULL, NULL);
+ 
+     pthread_mutex_lock(&s->model_mu);
+@@ -15537,6 +15616,32 @@
+         append_model_json(&b, s, "deepseek-v4-pro");
+     }
+     buf_puts(&b, "]}\n");
++    bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
++    buf_free(&b);
++    return ok;
++}
++
++static bool send_status(server *s, int fd) {
++    buf b = {0};
++    pthread_mutex_lock(&server_live.mu);
++    const double now = now_sec();
++    const bool decoding = !strcmp(server_live.phase, "think") || !strcmp(server_live.phase, "tool") ||
++                          !strcmp(server_live.phase, "text");
++    const double seconds = server_live.t0 > 0 ? now - server_live.t0 : 0;
++    double tps = server_live.recent_tps > 0 ? server_live.recent_tps : server_live.output_tps;
++    if (!decoding) tps = 0;
++    else if (now - server_live.window_t > 3.0) /* stalled: do not keep showing the old speed */
++        tps = (server_live.generated - server_live.window_generated) / (now - server_live.window_t);
++    buf_printf(&b,
++               "{\"object\":\"status\",\"pid\":%d,\"context_length\":%d,\"phase\":\"%s\",\"seconds\":%.3f,"
++               "\"cached_tokens\":%d,\"prompt_tokens\":%d,\"prompt_done\":%d,\"completion_tokens\":%d,"
++               "\"recent_tps\":%.2f,\"prefill_tps\":%.2f,\"output_tps\":%.2f,\"model\":",
++               (int)getpid(), s->ctx_size, server_live.phase, seconds,
++               server_live.cached, server_live.prompt, server_live.done, server_live.generated,
++               tps, server_live.prefill_tps, server_live.output_tps);
++    json_escape(&b, server_live.model);
++    buf_puts(&b, "}\n");
++    pthread_mutex_unlock(&server_live.mu);
+     bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
+     buf_free(&b);
+     return ok;
+@@ -15670,6 +15775,11 @@
+         http_request_free(&hr);
+         goto done;
+     }
++    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/status")) {
++        send_status(s, fd);
++        http_request_free(&hr);
++        goto done;
++    }
+     const char *model_path_prefix = "/v1/models/";
+     const size_t model_path_prefix_len = strlen(model_path_prefix);
+     if (!strcmp(hr.method, "GET") &&
+@@ -16236,6 +16346,9 @@
+     cfg.engine.placement_session_count_hint =
+         cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
+     cfg.engine.share_session_prefill_workspace = cfg.batched_sessions > 0;
++    /* The default is a link: name the file it leads to now, not later. */
++    if (!cfg.engine.model_path || !realpath(cfg.engine.model_path, server_live.model))
++        server_live.model[0] = '\0';
+     ds4_engine *engine = NULL;
+     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
+         ds4_gpu_config gpu_cfg = {0};
