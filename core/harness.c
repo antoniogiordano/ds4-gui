@@ -85,7 +85,7 @@ static void add_server(harness_file *f, harness_server s) {
 }
 void harness_file_free(harness_file *f) {
     if (!f) return;
-    free(f->folder); free(f->id); free(f->name); free(f->extends); free(f->icon); free(f->welcome); free(f->prompt);
+    free(f->folder); free(f->id); free(f->name); free(f->extends); free(f->icon); free(f->welcome); free(f->prompt); free(f->reasoning);
     free_all(f->tools, f->tool_count);
     free_all(f->without, f->without_count);
     for (size_t i = 0; i < f->command_count; i++) command_clear(&f->commands[i]);
@@ -122,7 +122,7 @@ static bool asks(const json *j) { const char *s = json_str(json_get(j, "approval
 static harness_file *read_from(int where, const char *id, char err[ERR_MAX]) {
     char *text = text_of(where, id, "harness.json"), *prompt = text_of(where, id, "prompt.md");
     json *j = text ? json_parse(text) : NULL;
-    const char *name = json_str(json_get(j, "name")), *extends = json_str(json_get(j, "extends")), *icon = json_str(json_get(j, "icon")), *welcome = json_str(json_get(j, "welcome"));
+    const char *name = json_str(json_get(j, "name")), *extends = json_str(json_get(j, "extends")), *icon = json_str(json_get(j, "icon")), *welcome = json_str(json_get(j, "welcome")), *reasoning = json_str(json_get(j, "reasoning"));
     harness_file *f = NULL;
     *err = 0;
     if (!text) snprintf(err, ERR_MAX, "The harness \"%.60s\" does not exist", id);
@@ -139,6 +139,7 @@ static harness_file *read_from(int where, const char *id, char err[ERR_MAX]) {
         if (extends && *extends) f->extends = xstrdup(extends);
         if (icon && *icon) f->icon = xstrdup(icon);
         if (welcome && *welcome) f->welcome = xstrdup(welcome);
+        if (json_get(j, "reasoning")) f->reasoning = xstrdup(reasoning ? reasoning : "?");
         size_t n = prompt ? strlen(prompt) : 0;
         while (n && strchr(" \t\r\n", prompt[n - 1])) prompt[--n] = 0;
         f->prompt = xstrdup(prompt ? prompt : "");
@@ -218,6 +219,13 @@ static char *quoted(const char *s) { return utf8_clean(s, strcspn(s, "\"")); }
 static void apply(harness *h, const harness_file *f, bool last) {
     if (f->icon) harness_set(&h->icon, f->icon);
     if (f->welcome) harness_set(&h->welcome, f->welcome);
+    if (f->reasoning) {
+        static const char *const levels[] = {"off", "low", "high"};
+        int k = 0;
+        while (k < 3 && strcmp(levels[k], f->reasoning)) k++;
+        if (k < 3) h->think = (think_level)k;
+        else problem(h, "%s: reasoning must be off, low or high%s", f->name, "");
+    }
     if (last) harness_set(&h->inherited, h->prompt ? h->prompt : "");
     if (*f->prompt) {
         buf b = {0};
@@ -268,6 +276,7 @@ harness *harness_preview(const harness_file *f) {
     char err[ERR_MAX];
     h->id = xstrdup(f->id);
     h->name = xstrdup(f->name);
+    h->think = THINK_UNSET;
     for (harness_file *p; (p = parent_of(chain[n - 1], err)); n++) {
         bool own = !strcmp(p->id, chain[n - 1]->id), again = n == CHAIN_MAX;
         for (int i = 0; i < n && !again; i++) again = !strcmp(p->id, chain[i]->id) && !(own && i == n - 1);
@@ -591,6 +600,7 @@ bool harness_save(harness_file *f, char err[ERR_MAX]) {
     put_string(&b, "extends", f->extends);
     put_string(&b, "icon", f->icon);
     put_string(&b, "welcome", f->welcome);
+    put_string(&b, "reasoning", f->reasoning);
     put_strings(&b, "tools", f->tools, f->tool_count);
     put_strings(&b, "without", f->without, f->without_count);
     for (size_t i = 0; i < f->command_count; i++) {

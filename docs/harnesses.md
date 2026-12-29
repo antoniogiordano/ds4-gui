@@ -35,6 +35,7 @@ harness is gone can be read but not go on. The name on screen can change at any 
 | `mcp` | MCP servers |
 | `icon` | an [SF Symbol](https://developer.apple.com/sf-symbols/), or the bundle id of an installed app to use its icon, like `org.blenderfoundation.blender`; inherited when missing |
 | `welcome` | text of the empty screen, inherited when missing |
+| `reasoning` | `off`, `low` or `high`: how much the model thinks before it acts. Inherited when missing; when none of them says it, the app's settings decide |
 
 ## Instructions
 

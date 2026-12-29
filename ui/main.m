@@ -694,7 +694,7 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     NSWindow *_window; DropView *_root; NSScrollView *_scroll; NSStackView *_fileRow; Composer *_input; NSTextField *_hint;
     NSSplitViewController *_split; NSTableView *_side; NSArray<SideItem *> *_list; NSMutableSet<NSString *> *_news; BOOL _listing; NSString *_chatsDir;
     NSTextField *_empty, *_error, *_folder; NSPopUpButton *_harness; Harnesses *_harnesses; NSDictionary<NSString *, NSArray<NSString *> *> *_known; NSStackView *_start; NSButton *_send, *_attach; NSLayoutConstraint *_inputHeight;
-    NSPopover *_settings; NSSegmentedControl *_level; NSButton *_autoEdit; NSTextView *_opening; NSTextField *_openingTitle, *_openingNote;
+    NSPopover *_settings; NSSegmentedControl *_level; NSButton *_autoEdit; NSTextView *_opening; NSTextField *_openingTitle, *_openingNote, *_levelNote;
     NSMutableArray<Pending *> *_files;
     Chat *_chat, *_working; BOOL _stick; int _port, _context; NSDate *_since; // the chat on screen; the one using the model, maybe the same
     model_info _model; pid_t _server; BOOL _startTried, _blocked; NSDate *_started; NSMutableArray<NSString *> *_later; NSString *_problem, *_logPath; // _server belongs to _bg
@@ -1160,6 +1160,7 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
 #pragma mark Settings
 
 - (think_level)level { return (think_level)MAX(THINK_OFF, MIN(THINK_HIGH, [NSUserDefaults.standardUserDefaults integerForKey:@"think"])); }
+- (think_level)used { think_level own = _chat ? agent_harness(_chat.agent)->think : THINK_UNSET; return own == THINK_UNSET ? [self level] : own; } // the harness comes first
 - (NSString *)opening { return _model.inject ? [NSUserDefaults.standardUserDefaults stringForKey:@"opening"] : @""; }
 - (void)applyOptions {
     for (Chat *c in _working && _working != _chat ? @[_chat, _working] : _chat ? @[_chat] : @[])
@@ -1261,8 +1262,9 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     NSStackView *all = column(8);
     addWide(all, label(@"Reasoning", [NSFont boldSystemFontOfSize:13], NSColor.labelColor));
     [all addArrangedSubview:_level];
-    addWide(all, label(@"Applies from the next message. Changing it during a chat makes the model read the whole conversation again, once.", small, NSColor.secondaryLabelColor));
-    [all setCustomSpacing:18 afterView:all.arrangedSubviews.lastObject];
+    _levelNote = label(@"", small, NSColor.secondaryLabelColor);
+    addWide(all, _levelNote);
+    [all setCustomSpacing:18 afterView:_levelNote];
     addWide(all, _openingTitle);
     addWide(all, box);
     addWide(all, _openingNote);
@@ -1472,10 +1474,13 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     NSString *state = _model.online || _working ? [name stringByAppendingString:_model.vision ? @"  ·  sees images" : @"  ·  text only"] : _blocked ? @"Waiting for macOS: allow access to Documents" : @"Starting the model…";
     if (_problem) state = _problem;
     if (_model.online && !_problem)
-        state = [state stringByAppendingFormat:@"  ·  reasoning %@%@", @[@"off", @"low", @"high"][[self level]], [self opening].length ? @" with opening" : @""];
+        state = [state stringByAppendingFormat:@"  ·  reasoning %@%@", @[@"off", @"low", @"high"][[self used]], [self opening].length ? @" with opening" : @""];
     if (_settings) {
         BOOL can = _model.inject || !_model.online;
-        _openingTitle.stringValue = [self level] == THINK_OFF ? @"Opening of the reply" : @"Opening of the reasoning";
+        const harness *own = _chat ? agent_harness(_chat.agent) : NULL;
+        _levelNote.stringValue = own && own->think != THINK_UNSET ? [NSString stringWithFormat:@"Not used in this chat: %@ always has it %@. To change that: Chat > Harnesses…", str(own->name), @[@"off", @"low", @"high"][own->think]]
+            : @"For the harnesses that do not choose their own. Applies from the next message. Changing it during a chat makes the model read the whole conversation again, once.";
+        _openingTitle.stringValue = [self used] == THINK_OFF ? @"Opening of the reply" : @"Opening of the reasoning";
         _openingNote.stringValue = can ? @"The model goes on from this text as if it had written it. Applies to the first reply to each message, not after tools. Empty: the model decides."
             : @"The running ds4-server cannot do this. Quit it and reopen ds4-gui, which starts its own.";
         _opening.editable = can;

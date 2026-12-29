@@ -539,12 +539,14 @@ static void harnesses(void) {
     /* The ones of the app, and one that extends another. */
     harness_entry *e;
     size_t n = harness_list(&e);
-    CHECK(n == 5 && !strcmp(e[0].id, "files") && !strcmp(e[1].id, "code") && !strcmp(e[2].id, "3d-modeling") && !strcmp(e[3].id, "blender") && !strcmp(e[4].id, "python"));
-    CHECK(!e[0].depth && e[1].depth == 1 && e[2].depth == 2 && e[3].depth == 3 && e[4].depth == 2);
+    CHECK(n == 6 && !strcmp(e[0].id, "files") && !strcmp(e[1].id, "code") && !strcmp(e[2].id, "3d-modeling") && !strcmp(e[3].id, "blender") && !strcmp(e[4].id, "python") && !strcmp(e[5].id, "vector-drawing"));
+    CHECK(!e[0].depth && e[1].depth == 1 && e[2].depth == 2 && e[3].depth == 3 && e[4].depth == 2 && e[5].depth == 1);
     for (size_t i = 0; i < n; i++) CHECK(!e[i].problem && e[i].shipped);
     harness_list_free(e, n);
     use("files");
     CHECK(there("ask list read write edit") && !*mode->inherited);
+    use("vector-drawing");
+    CHECK(there("ask list read write edit look") && strstr(mode->prompt, "one SVG file"));
     use("3d-modeling");
     CHECK(there("ask list read write edit bash build") && !harness_find(mode, "build")->ask);
     use("blender");
@@ -587,7 +589,7 @@ static void harnesses(void) {
     CHECK(!harness_save(f, err) && strstr(err, "which extends it"));
     harness_file_free(f);
     n = harness_list(&e);
-    CHECK(n == 7 && e[5].depth == 3 && !strcmp(e[5].id, "my-tests") && e[6].depth == 4 && e[6].mine && !e[6].shipped);
+    CHECK(n == 8 && e[5].depth == 3 && !strcmp(e[5].id, "my-tests") && e[6].depth == 4 && e[6].mine && !e[6].shipped);
     harness_list_free(e, n);
 
     /* The user's own Code takes the place of the app's, also for Python. */
@@ -600,13 +602,40 @@ static void harnesses(void) {
     use("python");
     CHECK(!mode->problem && there("ask list read write edit test") && strstr(mode->inherited, "what you change.\n\nTabs only.") && strstr(mode->prompt, "Tabs only.\n\nThe project"));
     n = harness_list(&e);
-    CHECK(n == 7 && e[1].mine && e[1].shipped && e[1].depth == 1 && e[2].depth == 2);
+    CHECK(n == 8 && e[1].mine && e[1].shipped && e[1].depth == 1 && e[2].depth == 2);
     harness_list_free(e, n);
     CHECK(shell("ls -l own/harnesses/code/harness.json | grep -q '^-rw-------' && rm -r own/harnesses/code"));
 
     /* Written by hand, and wrong. */
     CHECK(wrong("nowhere", "does not exist") && wrong("../code", "does not exist"));
     by_hand("bad", "{"); CHECK(wrong("bad", "not valid JSON"));
+    /* The reasoning: the nearest one that chooses it decides, else the settings. */
+    by_hand("calm", "{\"name\":\"C\",\"extends\":\"code\",\"reasoning\":\"off\"}"); by_hand("calmer", "{\"name\":\"D\",\"extends\":\"calm\"}");
+    for (int k = 0; k < 3; k++) {
+        const char *const ids[] = {"code", "calmer", "calmer"};
+        if (k == 2) {                          /* saved, it stays; taken away, it is inherited again */
+            f = harness_read("calmer", err);
+            harness_set(&f->reasoning, "low");
+            CHECK(harness_save(f, err));
+            harness_file_free(f);
+        }
+        agent *t = begin((reply[]){{.text = "x"}}, 1);
+        CHECK(agent_set_harness(t, ids[k], err) && agent_harness(t)->think == (k == 0 ? THINK_UNSET : k == 1 ? THINK_OFF : THINK_LOW));
+        ui.idle = false;
+        CHECK(agent_send(t, "go", NULL, 0, err));
+        UNTIL(ui.idle);
+        CHECK(strstr(fake.requests[0], k == 0 ? "\"reasoning_effort\":\"high\"" : k == 1 ? "\"think\":false" : "\"reasoning_effort\":\"low\""));
+        agent_free(t);
+    }
+    f = harness_read("calmer", err);
+    harness_set(&f->reasoning, NULL);
+    harness *plain = harness_preview(f);
+    CHECK(plain->think == THINK_OFF);
+    harness_free(plain);
+    harness_file_free(f);
+    CHECK(shell("rm -r own/harnesses/calm own/harnesses/calmer"));
+    by_hand("bad", "{\"name\":\"B\",\"reasoning\":\"much\"}"); CHECK(wrong("bad", "must be off, low or high"));
+    by_hand("bad", "{\"name\":\"B\",\"reasoning\":1}"); CHECK(wrong("bad", "must be off, low or high"));
     by_hand("bad", "{\"tools\":[]}"); CHECK(wrong("bad", "no name"));
     by_hand("bad", "{\"name\":\"B\",\"tools\":[\"fly\"]}"); CHECK(wrong("bad", "no built-in tool called \"fly\""));
     by_hand("bad", "{\"name\":\"B\",\"commands\":[{\"name\":\"read\",\"command\":\"x\"}]}"); CHECK(wrong("bad", "already a built-in"));
@@ -615,7 +644,7 @@ static void harnesses(void) {
     by_hand("bad", "{\"name\":\"B\",\"mcp\":[{\"command\":\"x\"}]}"); CHECK(wrong("bad", "at least one tool"));
     by_hand("bad", "{\"name\":\"B\",\"extends\":\"worse\"}"); by_hand("worse", "{\"name\":\"W\",\"extends\":\"bad\"}"); CHECK(wrong("bad", "which extends it"));
     n = harness_list(&e);
-    CHECK(n == 9 && e[7].problem && e[8].problem);
+    CHECK(n == 10 && e[8].problem && e[9].problem);
     harness_list_free(e, n);
     agent *a = begin((reply[]){{.text = "x"}}, 1);
     CHECK(agent_set_harness(a, "bad", err) && !agent_send(a, "hi", NULL, 0, err) && strstr(err, "cannot be used"));
@@ -721,6 +750,51 @@ static bool jpeg_wide(const attachment *a) {   /* twice as wide as tall */
     for (size_t i = 2; i + 9 < a->len && p[i] == 0xff; i += 2 + (size_t)(p[i + 2] << 8 | p[i + 3]))
         if (p[i + 1] == 0xc0 || p[i + 1] == 0xc2) return (p[i + 7] << 8 | p[i + 8]) == 2 * (p[i + 5] << 8 | p[i + 6]);
     return false;
+}
+/* An SVG comes back as a picture, with what is wrong in it. */
+#define SVG "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 200 100\">"
+static void drawings(void) {
+    if (!shell("command -v uv > /dev/null")) { printf("   (not tried: uv is not installed)\n"); return; }
+    use("vector-drawing");
+    script("sun.svg", SVG "<rect width=\"200\" height=\"100\" fill=\"#8cf\"/><circle cx=\"50\" cy=\"50\" r=\"30\" fill=\"#fc0\"/></svg>");
+    json *args = json_parse("{\"path\":\"sun.svg\"}");
+    attachment seen;
+    bool good;
+    char *text = tool_run(mode, dir, "look", args, NULL, &good, &seen, NULL);
+    CHECK(good && !strcmp(text, "viewBox 0 0 200 100, 2 shapes.") && seen.data && jpeg_wide(&seen));
+    free(text);
+    json_free(args);
+    attach_free(&seen);
+    CHECK(tool_ok("look", "{\"path\":\"sun.svg\",\"part\":\"20,20,60,60\"}", "Only the part 20,20,60,60.") && tool_ok("look", "{\"path\":\"sun.svg\",\"part\":[20,20,60,60]}", "Only the part")
+          && !tool_ok("look", "{\"path\":\"sun.svg\",\"part\":\"300,0,9,9\"}", "outside the drawing") && !tool_ok("look", "{\"path\":\"sun.svg\",\"part\":\"left\"}", "x,y,width,height"));
+    script("logo.svg", SVG "<circle cx=\"50\" cy=\"50\" r=\"30\" fill=\"#fff\"/><rect width=\"9\" height=\"9\" fill=\"url(#sky)\"/><use xlink:href=\"#leaf\"/></svg>");
+    CHECK(tool_ok("look", "{\"path\":\"logo.svg\"}", "shown here on gray") && tool_ok("look", "{\"path\":\"logo.svg\"}", "<rect> uses \"#sky\", which does not exist") && tool_ok("look", "{\"path\":\"logo.svg\"}", "\"#leaf\""));
+    script("none.svg", SVG "<g id=\"a\"/><g id=\"a\"/><script>x</script></svg>");
+    CHECK(tool_ok("look", "{\"path\":\"none.svg\"}", "nothing is visible") && tool_ok("look", "{\"path\":\"none.svg\"}", "used twice") && tool_ok("look", "{\"path\":\"none.svg\"}", "not drawn, and not by every program: script"));
+    script("bad.svg", SVG "\n<g></svg>");
+    CHECK(!tool_ok("look", "{\"path\":\"bad.svg\"}", "line 2"));
+    script("bad.svg", "<svg viewBox=\"0 0 9 9\"/>");
+    CHECK(!tool_ok("look", "{\"path\":\"bad.svg\"}", "must start with <svg xmlns"));
+    /* Nothing from outside: no other file, no address. */
+    script("bad.svg", SVG "<image xlink:href=\"/etc/hosts\" width=\"9\" height=\"9\"/></svg>");
+    CHECK(!tool_ok("look", "{\"path\":\"bad.svg\"}", "another file") && !tool_ok("look", "{\"path\":\"../sun.svg\"}", "outside the project") && !tool_ok("look", "{\"path\":\"gone.svg\"}", "no such file"));
+    /* The picture of the user, and one of the project, next to the drawing. */
+    attachment photo;
+    char p[1200];
+    CHECK(shell("printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -D > dot.png"));
+    snprintf(p, sizeof p, "%s/dot.png", dir);
+    CHECK(attach_load(p, NULL, 0, true, &photo, err));
+    args = json_parse("{\"path\":\"sun.svg\",\"reference\":\"attached\"}");
+    text = tool_run(mode, dir, "look", args, NULL, &good, &seen, &photo);
+    CHECK(good && !strncmp(text, "Left: the reference. Right: your drawing.\n", 41) && seen.data);
+    free(text);
+    json_free(args);
+    attach_free(&seen);
+    attach_free(&photo);
+    CHECK(tool_ok("look", "{\"path\":\"sun.svg\",\"reference\":\"dot.png\"}", "Left: the reference.") && !tool_ok("look", "{\"path\":\"sun.svg\",\"reference\":\"sun.svg\"}", "must be a picture")
+          && !tool_ok("look", "{\"path\":\"sun.svg\",\"reference\":\"attached\"}", "attached no picture") && !tool_ok("look", "{\"path\":\"sun.svg\",\"reference\":\"/etc/hosts\"}", "outside the project"));
+    CHECK(shell("rm -f *.svg dot.png"));
+    use("code");
 }
 static void modeling(void) {
     /* Each session has its own goal and tools, and a new one starts afresh. */
@@ -1071,7 +1145,7 @@ int main(void) {
     pthread_t t;
     pthread_create(&t, NULL, serve, NULL);
 #define RUN(f) do { f(); puts("ok " #f); } while (0)
-    RUN(parsing); RUN(watching); RUN(tools); RUN(harnesses); RUN(solids); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(asking); RUN(saving); RUN(files);
+    RUN(parsing); RUN(watching); RUN(tools); RUN(harnesses); RUN(solids); RUN(drawings); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(asking); RUN(saving); RUN(files);
     harness_free(mode);
     char cmd[1100];
     snprintf(cmd, sizeof cmd, "rm -r %s", dir);

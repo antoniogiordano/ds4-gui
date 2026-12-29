@@ -889,6 +889,7 @@ bool agent_send(agent *a, const char *text, attachment *files, size_t count, cha
     free((char *)a->now.opening);
     a->now = a->next;
     a->now.opening = xstrdup(a->next.opening);
+    if (a->h->think != THINK_UNSET) a->now.think = a->h->think;
     a->same_calls = 0;
     buf_free(&a->last_call);
     atomic_store(&a->stop, false);

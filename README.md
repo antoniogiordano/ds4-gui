@@ -51,9 +51,10 @@ You need a Mac with Apple Silicon, macOS 14 or later, and Apple's command line t
 The first time, the app asks for the project folder the model will work in, and macOS may ask to let it read your folders.
 The app is signed only for the Mac that built it: on another Mac, build it there.
 
-Two harnesses need more. The others work as they are:
+Some harnesses need more. The others work as they are:
 
-- **Python** and **3D Modeling** need [uv](https://docs.astral.sh/uv/). The first 3D model downloads two Python packages, about 6 MB.
+- **Python**, **3D Modeling** and **Vector Drawing** need [uv](https://docs.astral.sh/uv/). The first 3D model and the first drawing each
+  download two Python packages, about 6 MB.
 - **Blender** needs uv, [Blender](https://www.blender.org) in Applications (tried with 5.2), and once:
 
       uvx mcp-for-blender install-addon
@@ -110,21 +111,26 @@ A harness can **extend** another one: it gets all its instructions and tools, th
 changes, those that extend it follow.
 
 Chat > Harnesses… (⇧⌘H) shows them as a tree. There you make a new one from any of them, write its instructions, switch tools
-on and off, and add shell commands and MCP servers as tools. The ones of the app can be customized, and restored later. No code
+on and off, choose how much the model reasons, and add shell commands and MCP servers as tools. The ones of the app can be customized, and restored later. No code
 and no rebuild: [docs/harnesses.md](docs/harnesses.md).
 
 The ones of the app, each made from the one above it:
 
     Files                 look at files and change them
-    └─ Code               + shell
-       ├─ Python          + tests
-       └─ 3D Modeling     + solids from a script, no Blender needed
-          └─ Blender      + Blender: pictures, .blend files
+    ├─ Code               + shell
+    │  ├─ Python          + tests
+    │  └─ 3D Modeling     + solids from a script, no Blender needed
+    │     └─ Blender      + Blender: pictures, .blend files
+    └─ Vector Drawing     + sees the SVG files it draws
 
 - **Files**: `list`, `read`, `write` and `edit`, only inside the project folder, and `ask`, a question for you with options to pick, one or
   more, and always room for your own answer. "You Decide" leaves the choice to the model. It cannot run anything. Pictures and
   files dropped in the chat are read by the app, so they work in every harness.
 - **Code**: adds `bash`.
+- **Vector Drawing**: logos, icons, diagrams, posters and scenes as `.svg` files. The model writes the file and corrects it from what it
+  sees. Adds `look`: the drawing as a picture, whole or a part enlarged, with what is wrong in the file, like a color that is used
+  but not defined. With `reference` it puts the last picture you attached, or an image of the project, next to the drawing.
+  Drawings cannot load other files or addresses. It needs a model that sees pictures.
 - **Python**: uses `uv`, and adds `test`, which runs pytest.
 - **3D Modeling**: the model is described by a Python script (millimeters). If you do not say what it is for, it asks, because that
   decides the files and how it is built: `.stl` to print (one closed solid, no colors), `.glb` for web, games and renders, `.obj` (with its
@@ -158,7 +164,7 @@ the model files next to the script. `bash` always asks, and so do
 the commands and MCP tools of a harness, unless it says otherwise. `bash` runs with the permissions of your
 user and can leave the project: read the command before allowing it.
 
-Settings (⌘,): reasoning off, low or high, and a text the model starts its reasoning with (or its reply, when off).
+Settings (⌘,): reasoning off, low or high, for the harnesses that do not choose their own, and a text the model starts its reasoning with (or its reply, when off).
 Full screen: ⌃⌘F or the green button.
 
 No token or step limits: it works until it is done or you press Stop. When the context is 70% full the model summarizes

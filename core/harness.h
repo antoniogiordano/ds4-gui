@@ -13,6 +13,7 @@
 void harness_dirs(const char *shipped, const char *mine); /* once, before anything else */
 
 /* ---- What a harness can do, once put together ---- */
+typedef enum { THINK_UNSET = -1, THINK_OFF, THINK_LOW, THINK_HIGH } think_level;
 typedef enum { TOOL_NATIVE, TOOL_COMMAND, TOOL_SERVER } tool_kind; /* in tools.c; a shell command; from an MCP server */
 typedef struct {
     tool_kind kind;
@@ -27,6 +28,7 @@ typedef struct {
 typedef struct {
     char *id, *name, *icon, *welcome;
     char *inherited, *prompt;                  /* what comes from the ones it extends; all of it, with {folder} */
+    think_level think;                         /* THINK_UNSET: as in the settings */
     char *problem;                             /* why it cannot be used, or NULL */
     harness_tool *tools;
     size_t tool_count;
@@ -54,6 +56,7 @@ typedef struct { char *command; char **tools; size_t tool_count; bool ask, pictu
 typedef struct {
     char *folder;                              /* where it was read; NULL before it is saved */
     char *id, *name, *extends, *icon, *welcome, *prompt; /* extends: NULL for none; its own id: the one of the app */
+    char *reasoning;                           /* off, low or high; NULL: inherited */
     char **tools, **without;                   /* native tools it adds; inherited tools it removes */
     size_t tool_count, without_count;
     harness_command *commands;

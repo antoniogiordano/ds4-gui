@@ -1,0 +1,9 @@
+{
+  "name": "Vector Drawing",
+  "extends": "files",
+  "icon": "scribble.variable",
+  "welcome": "What shall we draw?\nDescribe a logo, an icon, a diagram, a poster or a scene, or drop a photo or a sketch here.",
+  "mcp": [
+    { "command": "bash \"$HARNESS/server.sh\"", "tools": ["look"], "pictures": true, "approval": "never" }
+  ]
+}

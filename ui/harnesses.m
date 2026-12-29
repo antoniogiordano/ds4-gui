@@ -121,7 +121,7 @@ static NSArray<NSString *> *linesOf(NSString *s) {
 @end
 @implementation Harnesses {
     NSWindow *_window; NSTableView *_table; harness_entry *_all; size_t _count; harness_file *_file; BOOL _filling, _dirty;
-    NSTextField *_name, *_origin, *_error, *_inheritedTitle; NSPopUpButton *_extends; NSButton *_own, *_showInherited; NSTextView *_prompt; CodeView *_inherited; NSStackView *_page, *_tools, *_adds;
+    NSTextField *_name, *_origin, *_error, *_inheritedTitle; NSPopUpButton *_extends, *_reasoning; NSButton *_own, *_showInherited; NSTextView *_prompt; CodeView *_inherited; NSStackView *_page, *_tools, *_adds;
 }
 - (void)show {
     if (!_window) [self build];
@@ -156,6 +156,11 @@ static NSArray<NSString *> *linesOf(NSString *s) {
     _extends.target = self;
     _extends.action = @selector(extendsChanged:);
     _extends.accessibilityLabel = @"Extends";
+    _reasoning = [NSPopUpButton new];
+    [_reasoning addItemsWithTitles:@[@"", @"Off", @"Low", @"High"]];
+    _reasoning.target = self;
+    _reasoning.action = @selector(reasoningChanged:);
+    _reasoning.accessibilityLabel = @"Reasoning";
     _origin = label(@"", [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor);
     _own = [NSButton buttonWithTitle:@"" target:self action:@selector(own:)];
     NSStackView *buttons = [NSStackView stackViewWithViews:@[[NSButton buttonWithTitle:@"New From This…" target:self action:@selector(create:)], _own, [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(reveal:)]]];
@@ -182,7 +187,7 @@ static NSArray<NSString *> *linesOf(NSString *s) {
     NSFont *bold = [NSFont boldSystemFontOfSize:13];
     _page = column(9);
     addWide(_page, _name);
-    [_page addArrangedSubview:[NSStackView stackViewWithViews:@[oneLine(@"Extends", [NSFont systemFontOfSize:13], NSColor.labelColor), _extends]]];
+    [_page addArrangedSubview:[NSStackView stackViewWithViews:@[oneLine(@"Extends", [NSFont systemFontOfSize:13], NSColor.labelColor), _extends, oneLine(@"Reasoning", [NSFont systemFontOfSize:13], NSColor.labelColor), _reasoning]]];
     addWide(_page, _origin);
     [_page addArrangedSubview:buttons];
     addWide(_page, _error);
@@ -292,6 +297,13 @@ static NSArray<NSString *> *linesOf(NSString *s) {
         }
     }
     _extends.enabled = mine && !self_;
+    NSArray *levels = @[@"off", @"low", @"high"];
+    harness *base = _file ? harness_preview(&(harness_file){.id = _file->id, .name = _file->name, .extends = _file->extends, .prompt = "", .folder = _file->folder}) : NULL; // without its own choice
+    [_reasoning itemAtIndex:0].title = base && base->think != THINK_UNSET ? [NSString stringWithFormat:@"Inherited (%@)", levels[base->think]] : @"As in Settings";
+    harness_free(base);
+    NSUInteger level = _file && _file->reasoning ? [levels indexOfObject:str(_file->reasoning)] : NSNotFound;
+    [_reasoning selectItemAtIndex:level == NSNotFound ? 0 : (NSInteger)level + 1];
+    _reasoning.enabled = mine;
     _origin.stringValue = custom ? @"Your version of a harness that comes with the app. The ones that extend it follow your changes." : mine ? @"Yours." : @"Comes with the app. To change it, customize it or make a new one from it.";
     _own.title = custom ? @"Restore Original" : mine || (e && !e->shipped) ? @"Move to Trash" : @"Customize";
     _error.stringValue = problem.length ? problem : h && h->problem ? str(h->problem) : @"";
@@ -405,6 +417,13 @@ static NSArray<NSString *> *linesOf(NSString *s) {
     NSString *why = _error.stringValue;
     harness_set(&_file->extends, old.UTF8String);
     [self fill:why];
+}
+- (void)reasoningChanged:(id)sender {
+    (void)sender;
+    [self flush];
+    NSInteger i = _reasoning.indexOfSelectedItem;
+    harness_set(&_file->reasoning, i ? [@[@"off", @"low", @"high"][(NSUInteger)i - 1] UTF8String] : NULL);
+    [self save];
 }
 - (void)toolChanged:(NSButton *)b { [self flush]; harness_switch_tool(_file, b.title.UTF8String, b.state == NSControlStateValueOn); [self save]; }
 - (void)toggleInherited:(id)sender { (void)sender; _inherited.hidden = _showInherited.state != NSControlStateValueOn; }

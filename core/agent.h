@@ -60,9 +60,8 @@ bool agent_set_harness(agent *a, const char *id, char err[ERR_MAX]);
 const harness *agent_harness(const agent *a);  /* never NULL; good until the next agent_set_harness or agent_free */
 /* From the next message. The opening starts the first reply to each message:
  * its reasoning, or its text with THINK_OFF. */
-typedef enum { THINK_OFF, THINK_LOW, THINK_HIGH } think_level;
 typedef struct {
-    think_level think;
+    think_level think;                         /* when the harness does not choose */
     const char *opening;
     bool vision;                               /* the model can see pictures */
     bool can_inject;                           /* also used to break loops in the reasoning */
