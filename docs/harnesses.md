@@ -29,7 +29,7 @@ harness is gone can be read but not go on. The name on screen can change at any 
 |---|---|
 | `name` | what you see; the only one that is required |
 | `extends` | id of the harness it starts from |
-| `tools` | built-in tools to add: `ask` `list` `read` `write` `edit` `bash` `model` `look` `blender` |
+| `tools` | built-in tools to add: `ask` `list` `read` `write` `edit` `bash` |
 | `without` | inherited tools to take away, of any kind |
 | `commands` | shell commands to offer as tools |
 | `mcp` | MCP servers |
@@ -71,6 +71,13 @@ A harness can bring its own scripts, in its folder: `$HARNESS` is the path of th
   { "command": "npx -y @playwright/mcp@latest --headless", "tools": ["browser_navigate", "browser_snapshot"], "approval": "ask" }
 ]
 ```
+
+`$HARNESS` works here too, so a harness can bring its own server. `harnesses/blender` does it, and shows how to add tools to an
+existing server: `server.py` passes its tools on and adds two.
+
+A tool can answer with a picture: it is shown in the chat, and the model sees it if it can. With `"pictures": true` the server also gets
+the last picture the user attached, in `params._meta["ds4-gui/picture"]` of every call (`mimeType` and `data` in base64). Without
+it, the server never gets the pictures.
 
 Only servers that speak over stdin and stdout. `tools` is the list of the ones to take, never all by itself: each tool slows a local
 model down. To see what a server offers, use List Its Tools in the window. The server starts with the first message of a chat, in

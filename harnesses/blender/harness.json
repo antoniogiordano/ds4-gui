@@ -3,5 +3,8 @@
   "extends": "3d-modeling",
   "icon": "cube.transparent",
   "without": ["build"],
-  "tools": ["model", "look", "blender"]
+  "mcp": [
+    { "command": "bash \"$HARNESS/server.sh\"",
+      "tools": ["model", "look", "execute_blender_code"], "pictures": true, "approval": "never" }
+  ]
 }

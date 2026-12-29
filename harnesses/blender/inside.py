@@ -131,16 +131,25 @@ def _clean(mesh):                                # booleans can leave slivers fa
         bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
         bm.to_mesh(mesh)
     bm.free()
+def _closed(mesh):
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    closed = all(e.is_manifold for e in bm.edges)
+    bm.free()
+    return closed
 def _boolean(a, others, kind):
     for b in others:
         for o in (a, b):
             if not isinstance(o, bpy.types.Object): raise TypeError(f"expected an object, not {type(o).__name__}")
         _bake(a); _bake(b)
-        if a.data.materials or b.data.materials: # a part without a color must not take the other's
-            if not a.data.materials: color(a, "#B8BCC4")
-            if not b.data.materials: _paint(b, a.data.materials[0]) if kind != "UNION" else color(b, "#B8BCC4")
+        if any(a.data.materials) or any(b.data.materials): # a part without a color must not take the other's
+            if not any(a.data.materials): color(a, "#B8BCC4")
+            if not any(b.data.materials): _paint(b, a.data.materials[0]) if kind != "UNION" else color(b, "#B8BCC4")
         m = a.modifiers.new("boolean", "BOOLEAN")
-        m.operation, m.solver, m.object, m.material_mode = kind, "EXACT", b, "TRANSFER"
+        # EXACT loses the whole solid when it touches itself, as a tube does in a tight bend; MANIFOLD needs closed ones
+        solvers = [s.identifier for s in m.bl_rna.properties["solver"].enum_items]
+        m.solver = "MANIFOLD" if "MANIFOLD" in solvers and _closed(a.data) and _closed(b.data) else "EXACT"
+        m.operation, m.object, m.material_mode = kind, b, "TRANSFER"
         _clean(_bake(a).data)
         bpy.data.objects.remove(b)
     return a
@@ -319,7 +328,26 @@ def directions(view):                           # degrees around Z from the fron
         return [(view, (turn, max(-89, min(89, up))))]
     except ValueError: raise Stop("view must be all, " + ", ".join(SIDES) + ', or "turn,up" in degrees such as "30,20"') from None
 
-def picture(parts, views, path):
+def beside(sheet, reference):                    # the reference on the left, as tall as the sheet
+    try: image = bpy.data.images.load(reference, check_existing=False)
+    except RuntimeError: raise Stop("reference must be a picture") from None
+    full = len(sheet)
+    try:
+        w, h = image.size
+        if not w or not h: raise Stop("reference must be a picture")
+        k = full / max(w, h)
+        w, h = max(1, round(w * k)), max(1, round(h * k))
+        image.scale(w, h)
+        px = numpy.array(image.pixels[:], dtype=numpy.float32).reshape(h, w, -1)
+    finally: bpy.data.images.remove(image)
+    if px.shape[2] < 3: px = numpy.repeat(px[:, :, :1], 3, axis=2)
+    a = px[:, :, 3:4] if px.shape[2] > 3 else 1
+    left = numpy.full((full, full, 4), 0.96, dtype=numpy.float32)
+    left[:, :, 3] = 1
+    y, x = (full - h) // 2, (full - w) // 2
+    left[y:y + h, x:x + w, :3] = px[:, :, :3] * a + 0.96 * (1 - a)
+    return numpy.concatenate((left, sheet), axis=1)
+def picture(parts, views, path, reference):
     low, high = bounds([m for _, m in parts])
     center = (low + high) / 2
     points = numpy.concatenate([corners(m) for _, m in parts]) - center
@@ -365,7 +393,8 @@ def picture(parts, views, path):
             if len(views) > 1: px[0, :, :3] = px[-1, :, :3] = px[:, 0, :3] = px[:, -1, :3] = 0.8
             x, y = (i % 2) * side, (0 if i > 1 or len(views) == 1 else side)
             sheet[y:y + side, x:x + side] = px
-        done = bpy.data.images.new("sheet", full, full)
+        if reference: sheet = beside(sheet, reference)
+        done = bpy.data.images.new("sheet", sheet.shape[1], full)
         done.pixels = sheet.ravel()
         done.filepath_raw, done.file_format = path, "PNG"
         done.save()
@@ -391,7 +420,7 @@ def show():                                     # frame the model for the user
     with bpy.context.temp_override(**place): bpy.ops.view3d.view_all()
 
 made_for = {}                                   # script: formats of its last model, so look judges it the same way
-def run(script, view="", formats="stl"):
+def run(script, view="", formats="stl", reference=""):
     said, good, parts = io.StringIO(), "1", []
     try:
         with bpy.context.temp_override(**window()):
@@ -401,7 +430,7 @@ def run(script, view="", formats="stl"):
             kinds = made_for.get(script, ["stl"])
             text = measure(parts, said, "stl" in kinds)
             if view:
-                picture(parts, views, os.path.join(out, "view.png"))
+                picture(parts, views, os.path.join(out, "view.png"), reference)
                 text = ("Four views: top left from a corner, top right front, bottom left from the right, bottom right from above.\n" if len(views) > 1 else f"View: {view}.\n") + text
             else:
                 save_files(parts, script, kinds)

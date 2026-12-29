@@ -288,9 +288,9 @@ static NSString *saved(NSString *dir, NSString *folder, const char *title, const
         return nil;
     };
     [table selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row(@"Python")] byExtendingSelection:NO];
-    CHECK(tool(@"test") && !tool(@"test").enabled && !tool(@"look"));
+    CHECK(tool(@"test") && !tool(@"test").enabled);
     [w create:@"Django" from:@"python" customize:NO];
-    CHECK(table.numberOfRows == 6 && table.selectedRow == row(@"Django") && prompt.editable && tool(@"look").state == NSControlStateValueOff && tool(@"bash").enabled);
+    CHECK(table.numberOfRows == 6 && table.selectedRow == row(@"Django") && prompt.editable && tool(@"bash").enabled);
     CHECK(_harness.numberOfItems == 8 && [_harness itemAtIndex:5].indentationLevel == 3); // the start screen follows
     [_harness selectItemAtIndex:5];
     [self harnessChanged:nil];

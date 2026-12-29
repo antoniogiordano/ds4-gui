@@ -15,7 +15,5 @@ typedef struct { attach_kind kind; char *name; char *data; size_t len; } attachm
 
 /* data NULL reads the file at path; otherwise path only gives the name. */
 bool attach_load(const char *path, const void *data, size_t len, bool vision, attachment *out, char err[ERR_MAX]);
-/* One picture with left and right next to each other, at the same height. */
-bool attach_beside(const attachment *left, const attachment *right, attachment *out);
 void attach_free(attachment *a);
 #endif

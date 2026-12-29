@@ -104,11 +104,13 @@ mcp *mcp_open(const char *cwd, char *const argv[], char *const env[], const char
     json_free(hello);
     return m;
 }
-bool mcp_call(mcp *m, const char *tool, const char *args, int timeout_ms, atomic_bool *stop, buf *text, buf *picture, char err[ERR_MAX]) {
+bool mcp_call(mcp *m, const char *tool, const char *args, const char *meta, int timeout_ms, atomic_bool *stop, buf *text, buf *picture, char err[ERR_MAX]) {
     buf p = {0};
     buf_puts(&p, "{\"name\":");
     buf_json(&p, tool);
-    buf_printf(&p, ",\"arguments\":%s}", args);
+    buf_printf(&p, ",\"arguments\":%s", args);
+    if (meta) buf_printf(&p, ",\"_meta\":%s", meta);
+    buf_puts(&p, "}");
     json *j = ask(m, "tools/call", p.p, timeout_ms, stop, err);
     buf_free(&p);
     if (!j) return false;
@@ -146,6 +148,8 @@ bool mcp_alive(const mcp *m) { return !m->lost; }
 void mcp_close(mcp *m) {
     if (!m) return;
     close(m->in);
+    siginfo_t gone = {0};                      /* a moment to clean up, then all it started is killed */
+    for (int i = 0; i < 40 && !waitid(P_PID, (id_t)m->pid, &gone, WEXITED | WNOHANG | WNOWAIT) && !gone.si_pid; i++) usleep(25000);
     close(m->out);
     tool_kill(m->pid);
     buf_free(&m->got);

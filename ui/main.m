@@ -4,7 +4,6 @@
 #import <QuartzCore/QuartzCore.h>
 #include "../core/live.h"
 #include "../core/agent.h"
-#include "../core/blender.h"
 #include "../core/chats.h"
 #include "../core/md.h"
 #include "../core/server.h"
@@ -356,7 +355,7 @@ static void fill(CodeView *v, NSString *s) { v.hidden = !s.length; v.code = s ?:
         for (NSArray *f in e.files) if (f[1] != NSNull.null) [_pictures addArrangedSubview:fileView(@"Model", f[1], 420)];
     _pictures.hidden = !_pictures.arrangedSubviews.count;
     self.waiting = waiting;
-    _question.stringValue = [e.name isEqualToString:@"bash"] ? @"Run this command? It gets the permissions of your user." : [e.name isEqualToString:@"model"] ? @"Build this model and save its files?"
+    _question.stringValue = [e.name isEqualToString:@"bash"] ? @"Run this command? It gets the permissions of your user."
         : [@[@"write", @"edit"] containsObject:e.name] ? @"Change this file?" : [NSString stringWithFormat:@"Use %@? It gets the permissions of your user.", e.name];
     if (waiting) { _body.hidden = NO; _toggle.state = NSControlStateValueOn; } // never ask about hidden content
     else if (!_chosen) {
@@ -728,7 +727,6 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     (void)n;
     [_working close];
     if (_chat != _working) [_chat close];
-    blender_close();
     dispatch_sync(_bg, ^{ server_stop(self->_server); self->_server = 0; }); // only the server started here
 }
 
@@ -1204,10 +1202,8 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     [self refresh];
 }
 - (void)checkHarness {
-    char err[ERR_MAX] = "";
     const harness *h = _chat ? agent_harness(_chat.agent) : NULL;
-    BOOL blender = h && (harness_find(h, "model") || harness_find(h, "look") || harness_find(h, "blender"));
-    [self fail:h && h->problem ? str(h->problem) : blender && !blender_ready(err) ? str(err) : @""];
+    [self fail:h && h->problem ? str(h->problem) : @""];
 }
 - (void)editHarnesses:(id)sender {
     (void)sender;

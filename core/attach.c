@@ -22,7 +22,8 @@ static CGImageRef decode(CGImageSourceRef src, int side) {
     return small;
 }
 /* Each image in its own square of the row; one alone keeps its shape. */
-static CFDataRef encode(CGImageRef *images, size_t count, size_t w, size_t h) {
+static CFDataRef encode(CGImageRef image) {
+    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
     CGRect all = CGRectMake(0, 0, (CGFloat)w, (CGFloat)h);
     CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef g = CGBitmapContextCreate(NULL, w, h, 8, 0, rgb, (uint32_t)kCGImageAlphaNoneSkipLast);
@@ -30,11 +31,7 @@ static CFDataRef encode(CGImageRef *images, size_t count, size_t w, size_t h) {
     if (g) {
         CGContextSetRGBFillColor(g, 1, 1, 1, 1); /* transparency would turn black */
         CGContextFillRect(g, all);
-        for (size_t i = 0; i < count; i++) {
-            CGFloat cell = (CGFloat)w / (CGFloat)count, iw = (CGFloat)CGImageGetWidth(images[i]), ih = (CGFloat)CGImageGetHeight(images[i]);
-            CGFloat room = count > 1 ? cell - 8 : cell, k = room / iw < (CGFloat)h / ih ? room / iw : (CGFloat)h / ih;
-            CGContextDrawImage(g, CGRectMake(cell * (CGFloat)i + (cell - iw * k) / 2, ((CGFloat)h - ih * k) / 2, iw * k, ih * k), images[i]);
-        }
+        CGContextDrawImage(g, all, image);
         CGImageRef flat = CGBitmapContextCreateImage(g);
         data = CFDataCreateMutable(NULL, 0);
         CGImageDestinationRef dst = CGImageDestinationCreateWithData(data, CFSTR("public.jpeg"), 1, NULL);
@@ -66,28 +63,10 @@ static void keep(attachment *out, CFDataRef jpeg) {
 static CFDataRef to_jpeg(CGImageSourceRef src) {
     CGImageRef small = decode(src, ATTACH_IMAGE_SIDE);
     if (!small) return NULL;
-    CFDataRef data = encode(&small, 1, CGImageGetWidth(small), CGImageGetHeight(small));
+    CFDataRef data = encode(small);
     CGImageRelease(small);
     return data;
 }
-bool attach_beside(const attachment *left, const attachment *right, attachment *out) {
-    const attachment *both[] = {left, right};
-    CGImageRef images[2] = {NULL, NULL};
-    for (size_t i = 0; i < 2; i++) {
-        CFDataRef raw = CFDataCreateWithBytesNoCopy(NULL, (const UInt8 *)both[i]->data, (CFIndex)both[i]->len, kCFAllocatorNull);
-        CGImageSourceRef src = CGImageSourceCreateWithData(raw, NULL);
-        if (src) { images[i] = decode(src, ATTACH_IMAGE_SIDE / 2); CFRelease(src); }
-        CFRelease(raw);
-    }
-    CFDataRef jpeg = images[0] && images[1] ? encode(images, 2, ATTACH_IMAGE_SIDE, ATTACH_IMAGE_SIDE / 2) : NULL;
-    for (size_t i = 0; i < 2; i++) if (images[i]) CGImageRelease(images[i]);
-    *out = (attachment){0};
-    if (!jpeg) return false;
-    keep(out, jpeg);
-    out->name = xstrdup("comparison.jpg");
-    return true;
-}
-
 /* macOS hands over file names with accents split from their letters. */
 static char *composed(const char *name) {
     char *clean = utf8_clean(name, strlen(name));

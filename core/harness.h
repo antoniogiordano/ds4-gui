@@ -7,6 +7,7 @@
 #ifndef HARNESS_H
 #define HARNESS_H
 #include <stdatomic.h>
+#include "attach.h"
 #include "util.h"
 
 void harness_dirs(const char *shipped, const char *mine); /* once, before anything else */
@@ -18,6 +19,7 @@ typedef struct {
     char *name, *description;
     char *json;                                /* for the request; NULL while its server has not answered */
     char *command;                             /* the command, or the one that starts the server */
+    bool pictures;                             /* its server gets the last picture of the user */
     bool ask;                                  /* wait for the user before running it */
     char *from;                                /* name of the harness that adds it */
     char *folder;                              /* and its folder, for commands: $HARNESS */
@@ -39,7 +41,7 @@ const harness_tool *harness_find(const harness *h, const char *name);
 void harness_connect(harness *h, const char *folder, atomic_bool *stop, buf *notes);
 void harness_tools_json(const harness *h, buf *out);
 /* A tool that is not native. picture gets a PNG or JPEG, if the tool made one. */
-bool harness_run(harness *h, const harness_tool *t, const char *folder, const json *args, atomic_bool *stop, buf *text, buf *picture, char err[ERR_MAX]);
+bool harness_run(harness *h, const harness_tool *t, const char *folder, const json *args, const attachment *given, atomic_bool *stop, buf *text, buf *picture, char err[ERR_MAX]);
 
 /* ---- The list ---- */
 typedef struct { char *id, *name, *icon, *problem; bool shipped, mine; int depth; } harness_entry; /* depth: 0 extends nothing */
@@ -48,7 +50,7 @@ void harness_list_free(harness_entry *e, size_t n);
 
 /* ---- One harness as written on disk, to edit it ---- */
 typedef struct { char *name, *description, *command; char **params; size_t param_count; bool ask; } harness_command; /* params: name, meaning, name... */
-typedef struct { char *command; char **tools; size_t tool_count; bool ask; } harness_server;
+typedef struct { char *command; char **tools; size_t tool_count; bool ask, pictures; } harness_server;
 typedef struct {
     char *folder;                              /* where it was read; NULL before it is saved */
     char *id, *name, *extends, *icon, *welcome, *prompt; /* extends: NULL for none; its own id: the one of the app */
@@ -71,6 +73,6 @@ void harness_set(char **field, const char *value);
 void harness_switch_tool(harness_file *f, const char *tool, bool on);
 void harness_put_command(harness_file *f, const char *old, const harness_command *c); /* old: the name it replaces, or NULL */
 void harness_put_server(harness_file *f, const char *old, const harness_server *s);   /* old: the command it replaces; s NULL removes */
-/* What an MCP server offers, as "name\tdescription" lines. */
-bool harness_ask_server(const char *command, const char *folder, atomic_bool *stop, buf *lines, char err[ERR_MAX]);
+/* What an MCP server offers, as "name\tdescription" lines. home: the folder of its harness. */
+bool harness_ask_server(const char *command, const char *home, const char *folder, atomic_bool *stop, buf *lines, char err[ERR_MAX]);
 #endif

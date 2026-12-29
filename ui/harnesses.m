@@ -27,11 +27,11 @@ static NSArray<NSString *> *linesOf(NSString *s) {
 // The form of an MCP server: its command, then the tools to take from it.
 @interface ServerForm : NSObject
 @property NSView *view;
-@property NSString *folder;
+@property NSString *folder, *home;                // the project, the harness
 - (instancetype)initWith:(const harness_server *)s;
 - (NSArray<NSString *> *)picked;
 @end
-@implementation ServerForm { @public NSTextField *_command, *_note; NSButton *_connect, *_ask; NSProgressIndicator *_spin; NSStackView *_list; NSMutableArray<NSButton *> *_tools; atomic_bool _stop; }
+@implementation ServerForm { @public NSTextField *_command, *_note; NSButton *_connect, *_ask, *_pictures; NSProgressIndicator *_spin; NSStackView *_list; NSMutableArray<NSButton *> *_tools; atomic_bool _stop; }
 - (instancetype)initWith:(const harness_server *)s {
     self = [super init];
     _tools = [NSMutableArray new];
@@ -60,8 +60,11 @@ static NSArray<NSString *> *linesOf(NSString *s) {
     [doc.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor].active = YES;
     [self.view addSubview:scroll];
     _ask = check(@"Ask me before each use", !s || s->ask);
-    _ask.frame = NSMakeRect(0, 20, 440, 18);
+    _ask.frame = NSMakeRect(0, 28, 440, 18);
     [self.view addSubview:_ask];
+    _pictures = check(@"Give it the last picture I attached", s && s->pictures);
+    _pictures.frame = NSMakeRect(0, 6, 440, 18);
+    [self.view addSubview:_pictures];
     for (size_t i = 0; s && i < s->tool_count; i++) [self add:str(s->tools[i]) about:@"" on:YES];
     if (!s) _note.stringValue = @"Take only the tools you need: each one slows the model down.";
     return self;
@@ -80,7 +83,7 @@ static NSArray<NSString *> *linesOf(NSString *s) {
 }
 - (void)connect:(id)sender {
     (void)sender;
-    NSString *command = _command.stringValue, *folder = self.folder;
+    NSString *command = _command.stringValue, *folder = self.folder, *home = self.home;
     if (!command.length) return;
     _connect.enabled = NO;
     _note.stringValue = @"Starting it: the first time it may download…";
@@ -88,7 +91,7 @@ static NSArray<NSString *> *linesOf(NSString *s) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         buf b = {0};
         char err[ERR_MAX] = "";
-        bool ok = harness_ask_server(command.UTF8String, folder.fileSystemRepresentation, &self->_stop, &b, err);
+        bool ok = harness_ask_server(command.UTF8String, home.fileSystemRepresentation, folder.fileSystemRepresentation, &self->_stop, &b, err);
         NSString *found = str(buf_str(&b)), *why = str(err);
         buf_free(&b);
         CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ // also while a sheet is open
@@ -331,7 +334,7 @@ static NSArray<NSString *> *linesOf(NSString *s) {
         for (size_t k = 0; k < _file->server_count; k++) here |= t->kind == TOOL_SERVER && !strcmp(_file->servers[k].command, t->command);
         NSString *about = t->kind == TOOL_SERVER ? [@"MCP: " stringByAppendingString:str(t->command)] : *t->description ? str(t->description) : str(t->command);
         NSString *from = strcmp(t->from, _file->name) ? [@"from " stringByAppendingString:str(t->from)] : @"";
-        if (t->ask && !(t->kind == TOOL_NATIVE && [@[@"write", @"edit", @"model"] containsObject:str(t->name)])) from = [from stringByAppendingString:from.length ? @"  ·  asks you" : @"asks you"];
+        if (t->ask && !(t->kind == TOOL_NATIVE && [@[@"write", @"edit"] containsObject:str(t->name)])) from = [from stringByAppendingString:from.length ? @"  ·  asks you" : @"asks you"];
         [self row:str(t->name) about:about from:from on:YES own:here ? t->kind : TOOL_NATIVE mine:mine];
         [shown addObject:str(t->name)];
     }
@@ -522,6 +525,7 @@ static NSArray<NSString *> *linesOf(NSString *s) {
     NSString *old = s ? str(s->command) : nil;
     ServerForm *form = [[ServerForm alloc] initWith:s];
     form.folder = self.folder ?: NSHomeDirectory();
+    form.home = strOrNil(_file->folder) ?: @"";
     [self ask:s ? @"MCP server" : @"New MCP server" about:@"It is a program with your permissions: it can read your files and use the network. Add only one you trust." view:form.view buttons:old ? @[@"Save", @"Cancel", @"Remove"] : @[@"Add", @"Cancel"] focus:form->_command done:^(NSInteger b) {
         [form end];
         if (b == 1) return;
@@ -529,7 +533,7 @@ static NSArray<NSString *> *linesOf(NSString *s) {
         NSArray<NSString *> *picked = [form picked];
         const char **raw = calloc(picked.count + 1, sizeof *raw);
         for (NSUInteger i = 0; i < picked.count; i++) raw[i] = picked[i].UTF8String;
-        harness_server fresh = {.command = (char *)form->_command.stringValue.UTF8String, .tools = (char **)raw, .tool_count = picked.count, .ask = form->_ask.state == NSControlStateValueOn};
+        harness_server fresh = {.command = (char *)form->_command.stringValue.UTF8String, .tools = (char **)raw, .tool_count = picked.count, .ask = form->_ask.state == NSControlStateValueOn, .pictures = form->_pictures.state == NSControlStateValueOn};
         [self change:^{ harness_put_server(self->_file, old.UTF8String, &fresh); }];
         free(raw);
     }];

@@ -1,6 +1,6 @@
 /* What the model can do. File tools stay in the project
  * folder. bash does not: it has the user's own permissions, which is why it
- * always needs approval. Model scripts run locked in, see blender.h. */
+ * always needs approval. What a harness adds is in harness.h. */
 #ifndef TOOLS_H
 #define TOOLS_H
 #include <stdatomic.h>

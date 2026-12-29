@@ -1,10 +1,10 @@
 CC = clang
 MIN = -mmacosx-version-min=14.0
-CFLAGS = -Ibuild -std=c11 -O2 -g -Wall -Wextra -Wshadow $(MIN)
+CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Wshadow $(MIN)
 OBJCFLAGS = -fobjc-arc -O2 -g -Wall -Wextra $(MIN)
 CORELIBS = -framework CoreFoundation -framework CoreGraphics -framework ImageIO -framework IOKit
 CORE = $(patsubst core/%.c,build/%.o,$(wildcard core/*.c))
-HEAD = $(wildcard core/*.h) build/blender.inc
+HEAD = $(wildcard core/*.h)
 APP = ds4-gui.app
 DS4 = ../ds4
 
@@ -37,8 +37,6 @@ build/ds4-server: $(wildcard patch/*.patch) $(wildcard $(DS4)/*.c $(DS4)/*.h $(D
 	cp build/ds4/ds4-server $@
 build:
 	mkdir -p build
-build/blender.inc: core/blender.py | build
-	(echo "static const"; xxd -i -n blender_py $<) > $@
 
 # Memory errors and data races need separate builds; make -j runs them together.
 test: test-asan test-tsan test-ui

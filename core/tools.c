@@ -1,5 +1,4 @@
 #include "tools.h"
-#include "blender.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,7 +12,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,12 +30,6 @@ static const struct { const char *name, *json; bool ask; } natives[] = {
     {"write", FN("write", "Create or overwrite a text file.", S("path") "," S("content"), "\"path\",\"content\""), true},
     {"edit", FN("edit", "Replace one exact, unique text match in a file.", S("path") "," S("old") "," S("new"), "\"path\",\"old\",\"new\""), true},
     {"bash", FN("bash", "Run a shell command in the project directory. Default timeout 120 seconds. Background processes end with the command.", S("command") "," I("timeout_sec"), "\"command\""), true},
-    {"model", FN("model", "Build the model of a script, measure it and save the files next to the script. formats: one or more of stl, blend, glb, obj, separated by commas.", S("path") "," S("formats"), "\"path\",\"formats\""), true},
-    {"look", FN("look", "Build the model of a script and see a picture of it. view: all (four views, the default), corner, front, back, left, right, top, bottom. A single view is larger. "
-       "view can also be the camera angle, turn,up in degrees: 0,0 is the front, 30,20 from its right and above. "
-       "reference puts a picture next to it to compare: attached for the last one from the user, or an image file of the project.",
-       S("path") "," S("view") "," S("reference"), "\"path\""), false},
-    {"blender", FN("blender", "Run Python in the Blender window the user is watching, to inspect or try something. Print what you need. The next model or look rebuilds the scene from the script, so changes to keep go in the script.", S("code"), "\"code\""), false},
 };
 bool tool_native(const char *name, const char **description, const char **json_text, bool *ask) {
     static const char start[] = "\"description\":\"";
@@ -308,98 +300,6 @@ char *tool_program(const char *root, char *const argv[], char *const env[], int 
     return buf_take(&res);
 }
 
-/* model writes the .stl next to the script; look only makes a picture. */
-/* What model saved is marked with its size and time. If they no longer match,
- * someone else wrote the file, and building again must not lose their work. */
-#define MARK "ds4-gui.saved"
-static void mark_of(const struct stat *st, char out[64]) {
-    snprintf(out, 64, "%lld %lld.%09ld", (long long)st->st_size, (long long)st->st_mtimespec.tv_sec, st->st_mtimespec.tv_nsec);
-}
-static void mark(const char *file) {
-    struct stat st;
-    char m[64];
-    if (stat(file, &st)) return;
-    mark_of(&st, m);
-    setxattr(file, MARK, m, strlen(m), 0, XATTR_NOFOLLOW);
-}
-static bool ours(const char *file) {
-    struct stat st;
-    char m[64], was[64] = "";
-    if (stat(file, &st)) return errno == ENOENT;
-    mark_of(&st, m);
-    ssize_t n = getxattr(file, MARK, was, sizeof was - 1, 0, XATTR_NOFOLLOW);
-    return n > 0 && !strcmp(was, m);
-}
-static bool parse_formats(const json *f, unsigned *files) {
-    const char *s = json_str(f);
-    *files = 0;
-    if (!s) {                                  /* some models send a list */
-        const json *one = json_first(f);
-        for (; one; one = one->next) { unsigned bit; if (!json_str(one) || !parse_formats(one, &bit)) return false; *files |= bit; }
-        return *files != 0;
-    }
-    while (*(s += strspn(s, " ,."))) {
-        size_t n = strcspn(s, " ,"), i = 0;
-        while (i < FILE_MTL && (strlen(model_file_ext[i]) != n || strncasecmp(s, model_file_ext[i], n))) i++;
-        if (i == FILE_MTL) return false;
-        *files |= 1u << i;
-        s += n;
-    }
-    return *files != 0;
-}
-
-static char *run_script(const char *root, const char *path, const char *view, unsigned files, const char *reference, const attachment *given,
-                        atomic_bool *stop, bool *ok, attachment *image) {
-    char file[PATH_MAX], name[PATH_MAX], real[PATH_MAX], err[ERR_MAX] = "", to[FILE_KINDS][PATH_MAX];
-    if (!resolve(root, path, false, file, err)) return failed(ok, err);
-    size_t n = strlen(path);
-    if (n < 4 || strcmp(path + n - 3, ".py")) return failed(ok, "path must be a .py script");
-    if (files >> FILE_OBJ & 1) files |= 1u << FILE_MTL;
-    for (int i = 0; i < FILE_KINDS && !view; i++) if (files >> i & 1) {
-        if (snprintf(name, sizeof name, "%.*s.%s", (int)n - 3, path, model_file_ext[i]) >= (int)sizeof name) return failed(ok, "path too long");
-        if (!resolve(root, name, true, to[i], err)) return failed(ok, err);
-        if (i != FILE_STL && !ours(to[i])) {
-            snprintf(err, sizeof err, "%.300s was made or changed by the user, so it is not replaced. Save the script under another name and build that one.", name);
-            return failed(ok, err);
-        }
-    }
-    files &= ~(1u << FILE_MTL);
-    attachment ref = {0}, mine = {0};
-    if (reference && !strcmp(reference, "attached")) {
-        if (!given) return failed(ok, "the user attached no picture");
-    } else if (reference) {
-        if (!resolve(root, reference, false, real, err)) return failed(ok, err);
-        if (!attach_load(real, NULL, 0, true, &ref, err) || ref.kind != ATTACH_IMAGE) { attach_free(&ref); return failed(ok, *err ? err : "reference must be a picture"); }
-        given = &ref;
-    }
-    buf report = {0}, results[FILE_KINDS] = {0}, b = {0}, saved = {0};
-    buf result = {0};
-    *ok = blender_run(root, file, view, files, stop, &report, view ? &result : results);
-    if (*ok && view && reference) {
-        *ok = attach_load("view.png", result.p, result.len, true, &mine, err) && attach_beside(given, &mine, image);
-        attach_free(&mine);
-        if (*ok) buf_puts(&b, "Left: the reference. Right: your model.\n");
-    } else if (*ok && view) *ok = attach_load("view.png", result.p, result.len, true, image, err);
-    else for (int i = 0; i < FILE_KINDS && *ok; i++) if (results[i].len) {
-        *ok = save(to[i], results[i].p, results[i].len, err);
-        if (*ok) {
-            mark(to[i]);
-            buf_printf(&saved, "%s%.*s.%s", saved.len ? ", " : "", (int)n - 3, path, model_file_ext[i]);
-        }
-    }
-    if (!*ok) buf_printf(&b, "error: %s%s", *err ? err : "", *err ? "\n" : "");
-    char *text = clip(buf_str(&report), report.len);
-    buf_puts(&b, text);
-    if (saved.len) buf_printf(&b, "\nSaved %s", saved.p);
-    buf_free(&saved);
-    for (int i = 0; i < FILE_KINDS; i++) buf_free(&results[i]);
-    free(text);
-    attach_free(&ref);
-    buf_free(&report);
-    buf_free(&result);
-    return buf_take(&b);
-}
-
 char *tool_run(harness *h, const char *root, const char *name, const json *a, atomic_bool *stop, bool *ok, attachment *image, const attachment *given) {
     char file[PATH_MAX], err[ERR_MAX] = "";
     const char *path = json_str(json_get(a, "path"));
@@ -409,7 +309,7 @@ char *tool_run(harness *h, const char *root, const char *name, const json *a, at
     if (!known) return failed(ok, "unknown tool");
     if (known->kind != TOOL_NATIVE) {
         buf said = {0}, seen = {0}, b = {0};
-        *ok = harness_run(h, known, root, a, stop, &said, &seen, err);
+        *ok = harness_run(h, known, root, a, given, stop, &said, &seen, err);
         if (*err) buf_printf(&b, "error: %s%s", err, said.len ? "\n" : "");
         if (seen.len) {
             char why[ERR_MAX];
@@ -422,24 +322,6 @@ char *tool_run(harness *h, const char *root, const char *name, const json *a, at
         buf_free(&said);
         buf_free(&seen);
         return buf_take(&b);
-    }
-    if (!strcmp(name, "model") || !strcmp(name, "look")) {
-        const char *view = json_str(json_get(a, "view")), *reference = json_str(json_get(a, "reference"));
-        bool look = !strcmp(name, "look");
-        unsigned files = 0;
-        if (!look && !parse_formats(json_get(a, "formats"), &files))
-            return failed(ok, "formats must be one or more of stl, blend, glb, obj. If the user has not said what the model is for, use ask first");
-        if (!look || (reference && !*reference)) reference = NULL;
-        return run_script(root, path, !look ? NULL : view && *view ? view : reference ? "corner" : "all", files, reference, given, stop, ok, image);
-    }
-    if (!strcmp(name, "blender")) {
-        const char *code = json_str(json_get(a, "code"));
-        if (!code || !*code) return failed(ok, "code is required");
-        buf said = {0};
-        *ok = blender_code(root, code, stop, &said);
-        char *text = clip(said.p, said.len);
-        buf_free(&said);
-        return text;
     }
     if (!strcmp(name, "list")) {
         if (!resolve(root, path ? path : ".", false, file, err)) return failed(ok, err);

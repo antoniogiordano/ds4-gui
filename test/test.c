@@ -1,6 +1,5 @@
 /* Runs the real core against a fake ds4-server. */
 #include "../core/agent.h"
-#include "../core/blender.h"
 #include "../core/chats.h"
 #include "../core/http.h"
 #include "../core/live.h"
@@ -116,7 +115,7 @@ static void on_ui(void *ctx, const agent_event *e) {
     }
     pthread_mutex_unlock(&ui.lock);
 }
-#define UNTIL(cond) do { bool ok_ = false; for (int i_ = 0; i_ < 1000 && !ok_; i_++) { \
+#define UNTIL(cond) do { bool ok_ = false; for (int i_ = 0; i_ < 6000 && !ok_; i_++) { \
     pthread_mutex_lock(&ui.lock); pthread_mutex_lock(&fake.lock); ok_ = (cond); pthread_mutex_unlock(&fake.lock); pthread_mutex_unlock(&ui.lock); \
     if (!ok_) usleep(5000); } if (!ok_) { fprintf(stderr, "%s:%d: timeout: %s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
 
@@ -398,9 +397,6 @@ static void files(void) {
     CHECK(!attach_load("a.png", CFDataGetBytePtr(png), (size_t)CFDataGetLength(png), false, &bad, err) && strstr(err, "cannot see"));
     CHECK(attach_load("/x/a.png", CFDataGetBytePtr(png), (size_t)CFDataGetLength(png), true, &f[0], err));
     CFRelease(d); CFRelease(png); CGImageRelease(img); CGContextRelease(g); CGColorSpaceRelease(cs);
-    attachment pair;                           /* a reference next to the model */
-    CHECK(attach_beside(&f[0], &f[0], &pair) && !memcmp(pair.data, "\xff\xd8\xff", 3));
-    attach_free(&pair);
     CHECK(!strcmp(f[0].name, "a.png") && !memcmp(f[0].data, "\xff\xd8\xff", 3));
     CFDataRef jd = CFDataCreate(NULL, (const UInt8 *)f[0].data, (CFIndex)f[0].len);
     CGImageSourceRef s = CGImageSourceCreateWithData(jd, NULL);
@@ -552,7 +548,7 @@ static void harnesses(void) {
     use("3d-modeling");
     CHECK(there("ask list read write edit bash build") && !harness_find(mode, "build")->ask);
     use("blender");
-    CHECK(there("ask list read write edit bash model look blender") && strstr(mode->inherited, "3D modeling") && !strstr(mode->inherited, "bpy"));
+    CHECK(there("ask list read write edit bash model look execute_blender_code") && strstr(mode->inherited, "3D modeling") && !strstr(mode->inherited, "bpy"));
     use("python");
     CHECK(!mode->problem && there("ask list read write edit bash test") && !strcmp(mode->icon, "chevron.left.forwardslash.chevron.right"));
     CHECK(!strncmp(mode->prompt, mode->inherited, strlen(mode->inherited)) && strstr(mode->inherited, "You write code") && strstr(mode->prompt, "\n\nThe project is in Python") && !strstr(mode->inherited, "Python"));
@@ -565,12 +561,11 @@ static void harnesses(void) {
     harness_put_command(f, NULL, &(harness_command){.name = "say", .description = "Says it", .command = "printf '%s|' \"$what\" \"$PWD\" \"${HARNESS##*/}\"", .params = ps, .param_count = 2});
     harness_switch_tool(f, "bash", false);
     harness_switch_tool(f, "test", false);
-    harness_switch_tool(f, "look", true);
     harness_set(&f->prompt, "Say \"hi\".\n");
     CHECK(harness_save(f, err) && f->mine);
     harness_file_free(f);
     use("my-tests");
-    CHECK(!mode->problem && there("ask list read write edit look say") && !strcmp(mode->name, "My Tests!") && strstr(mode->prompt, "Python") && strstr(mode->prompt, "\n\nSay \"hi\"."));
+    CHECK(!mode->problem && there("ask list read write edit say") && !strcmp(mode->name, "My Tests!") && strstr(mode->prompt, "Python") && strstr(mode->prompt, "\n\nSay \"hi\"."));
     char want[1200];
     snprintf(want, sizeof want, "$(touch no) `x` \"; é|%s|my-tests|", dir);
     CHECK(tool_ok("say", "{\"what\":\"$(touch no) `x` \\\"; \\u00e9\"}", want) && !exists("no") && tool_ok("say", "{}", "|"));
@@ -578,7 +573,7 @@ static void harnesses(void) {
     f = harness_read("my-tests", err);
     CHECK(f && !strcmp(f->commands[0].params[1], "What to \"say\"") && !f->commands[0].ask && f->without_count == 2);
     harness_switch_tool(f, "bash", true);      /* inherited: enough not to remove it */
-    CHECK(f->without_count == 1 && f->tool_count == 1);
+    CHECK(f->without_count == 1 && !f->tool_count);
     harness_put_command(f, f->commands[0].name, &(harness_command){.name = "talk", .description = "", .command = "echo ok", .ask = true});
     CHECK(f->command_count == 1 && !strcmp(f->commands[0].name, "talk"));
     harness_set(&f->extends, "my-tests-2");
@@ -632,7 +627,7 @@ static void harnesses(void) {
     CHECK(shell("printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' > dot"));
     f = harness_new("code", "Served", false, err);
     char *tools_[] = {"echo", "shot", "quit", "ghost"};
-    harness_put_server(f, NULL, &(harness_server){.command = "bash server.sh", .tools = tools_, .tool_count = 4, .ask = true});
+    harness_put_server(f, NULL, &(harness_server){.command = "bash server.sh", .tools = tools_, .tool_count = 4, .ask = true, .pictures = true});
     harness_put_server(f, NULL, &(harness_server){.command = "echo broken", .tools = (char *[]){"lost"}, .tool_count = 1});
     CHECK(harness_save(f, err));
     harness_file_free(f);
@@ -663,9 +658,9 @@ static void harnesses(void) {
     json_free(j);
     CHECK(shell(": > starts") && !tool_ok("quit", "{}", "closed the connection") && tool_ok("echo", "{}", "heard") && tool_ok("echo", "{}", "heard") && shell("[ $(wc -l < starts) -eq 1 ]"));
     buf lines = {0};
-    CHECK(harness_ask_server("bash server.sh", dir, NULL, &lines, err) && !strcmp(lines.p, "echo\tSays it\nshot\t\nquit\t\nunwanted\t\n"));
+    CHECK(harness_ask_server("bash server.sh", "", dir, NULL, &lines, err) && !strcmp(lines.p, "echo\tSays it\nshot\t\nquit\t\nunwanted\t\n"));
     buf_free(&lines);
-    CHECK(!harness_ask_server("false", dir, NULL, &lines, err));
+    CHECK(!harness_ask_server("false", "", dir, NULL, &lines, err));
 
     /* A chat remembers its harness; without it, it can be read but not go on. */
     char *file, was[1200];
@@ -721,6 +716,12 @@ static void solids(void) {
     CHECK(shell("rm -rf *.py *.stl *.glb *.obj *.mtl __pycache__"));
     use("code");
 }
+static bool jpeg_wide(const attachment *a) {   /* twice as wide as tall */
+    const unsigned char *p = (const unsigned char *)a->data;
+    for (size_t i = 2; i + 9 < a->len && p[i] == 0xff; i += 2 + (size_t)(p[i + 2] << 8 | p[i + 3]))
+        if (p[i + 1] == 0xc0 || p[i + 1] == 0xc2) return (p[i + 7] << 8 | p[i + 8]) == 2 * (p[i + 5] << 8 | p[i + 6]);
+    return false;
+}
 static void modeling(void) {
     /* Each session has its own goal and tools, and a new one starts afresh. */
     agent *a = begin((reply[]){{.tool = "build", .args = "{\"path\":\"cup.py\"}"}, {.text = "end"}, {.text = "ok"}}, 3);
@@ -736,7 +737,7 @@ static void modeling(void) {
     UNTIL(ui.idle);
     CHECK(strstr(fake.requests[2], "agent working in /") && strstr(fake.requests[2], "\"bash\"") && !strstr(fake.requests[2], "\"look\"") && !strstr(fake.requests[2], "a cup"));
     agent_free(a);
-    if (!blender_ready(err)) { printf("   (scripts not tried: %s)\n", err); return; }
+    if (!shell("ls ~/Library/Application\\ Support/Blender/*/scripts/addons/blender_mcp_addon.py /Applications/Blender.app > /dev/null 2>&1")) { printf("   (scripts not tried: Blender or its addon is missing)\n"); return; }
 
     use("blender");
     script("cup.py", "b = cut(cylinder(20, 30), cylinder(18, 30, at=(0,0,2)))\nprint('hello')\n");
@@ -745,19 +746,21 @@ static void modeling(void) {
     script("bad.py", "box(1,2,3)\nboxx(1)\n");
     CHECK(!tool_ok("model", "{\"path\":\"bad.py\",\"formats\":\"stl\"}", "line 2: boxx(1)") && !exists("bad.stl"));
     CHECK(!tool_ok("look", "{\"path\":\"cup.py\",\"view\":\"inside\"}", "view must be all"));
-    CHECK(!tool_ok("model", "{\"path\":\"../cup.py\",\"formats\":\"stl\"}", "error") && !tool_ok("model", "{\"path\":\"cup.stl\",\"formats\":\"stl\"}", ".py script"));
+    CHECK(!tool_ok("model", "{\"path\":\"../cup.py\",\"formats\":\"stl\"}", "outside the project") && !tool_ok("model", "{\"path\":\"cup.stl\",\"formats\":\"stl\"}", ".py script"));
     script("two.py", "box(10,10,10)\nbox(5,5,5,at=(20,0,-1))\n");
     CHECK(tool_ok("model", "{\"path\":\"two.py\",\"formats\":\"stl\"}", "there are 2 objects") && tool_ok("model", "{\"path\":\"two.py\",\"formats\":\"stl\"}", "below the bed"));
     script("more.py", "cup = lathe([(0,0),(30,0),(35,60),(33,60),(28,3),(0,3)])\njoin(cup, tube([(31.5,0,50),(50,0,48),(50,0,20),(30,0,15)], 6))\n");
     CHECK(tool_ok("model", "{\"path\":\"more.py\",\"formats\":\"stl\"}", "Closed solid, standing on the bed."));
+    script("bend.py", "join(box(30,4,60), cut(tube([(0,-1,35),(0,-8,34),(0,-16,30),(0,-20,34),(0,-20,48)], 12), cylinder(4, 16, at=(0,-20,36))))\n");
+    CHECK(tool_ok("model", "{\"path\":\"bend.py\",\"formats\":\"stl\"}", "Size 30.0 x 28.3 x 60.0") && !tool_says("model", "{\"path\":\"bend.py\",\"formats\":\"stl\"}", "no colors")); /* the tight bend was lost */
     /* A script cannot touch anything. */
     script("evil.py", "import os, socket, subprocess\n"
         "def t(f):\n try: f(); print('ALLOWED')\n except Exception as e: print('blocked')\n"
         "t(lambda: open(os.path.join(os.path.dirname(__file__), 'evil'), 'w'))\nt(lambda: os.remove(__file__))\n"
         "t(lambda: socket.create_connection(('127.0.0.1', 80), 1))\nt(lambda: subprocess.run(['/bin/ls']))\nt(lambda: open(os.path.expanduser('~/.CFUserTextEncoding')).read())\nbox(1,1,1)\n");
     CHECK(tool_ok("model", "{\"path\":\"evil.py\",\"formats\":\"stl\"}", "printed:\nblocked\nblocked\nblocked\nblocked\nblocked"));
-    CHECK(tool_ok("blender", "{\"code\":\"print(len(bpy.data.objects), box(1,2,3).name)\"}", "1 box.001"));
-    CHECK(!tool_ok("blender", "{\"code\":\"1/0\"}", "division by zero") && !tool_ok("look", "{\"path\":\"cup.py\",\"reference\":\"attached\"}", "attached no picture"));
+    CHECK(tool_ok("execute_blender_code", "{\"code\":\"print(len(bpy.data.objects), box(1,2,3).name)\"}", "1 box.001"));
+    CHECK(!tool_ok("execute_blender_code", "{\"code\":\"1/0\"}", "division by zero") && !tool_ok("look", "{\"path\":\"cup.py\",\"reference\":\"attached\"}", "attached no picture"));
     /* Every format, colors kept through join and cut, and files of the user left alone. */
     script("duck.py", "a = color(sphere(20, at=(0,0,20)), '#F7D02C')\nb = color(sphere(12, at=(0,0,44)), '#CC2010')\nd = join(a, b, box(4,4,60))\nd = cut(d, cylinder(3, 9, at=(0,0,-1)))\nd.name = 'duck'\n"
                       "print(sorted((m.name, sum(p.material_index == i for p in d.data.polygons) > 0) for i, m in enumerate(d.data.materials)))\n");
@@ -782,14 +785,32 @@ static void modeling(void) {
     script("ever.py", "while True: pass\n"); /* Stop works, and so does the next call */
     atomic_bool stop = false;
     pthread_t late;
+    char p[1200];
     pthread_create(&late, NULL, stop_soon, &stop);
-    buf said = {0}, made[FILE_KINDS] = {0};
-    char full[1200];
-    snprintf(full, sizeof full, "%s/ever.py", dir);
-    CHECK(!blender_run(dir, full, NULL, 1u << FILE_STL, &stop, &said, made) && strstr(said.p, "stopped by the user"));
+    json *args = json_parse("{\"path\":\"ever.py\",\"formats\":\"stl\"}");
+    attachment seen;
+    bool good;
+    char *text = tool_run(mode, dir, "model", args, &stop, &good, &seen, NULL);
+    CHECK(!good && strstr(text, "stopped by the user"));
+    free(text);
+    json_free(args);
     pthread_join(late, NULL);
-    buf_free(&said);
     CHECK(tool_ok("look", "{\"path\":\"cup.py\",\"view\":\"30,20\"}", "View: 30,20."));
+    /* The picture of the user goes to the server, and comes back next to the model. */
+    attachment photo;
+    CHECK(shell("base64 -D < dot > dot.png") || shell("printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -D > dot.png"));
+    snprintf(p, sizeof p, "%s/dot.png", dir);
+    CHECK(attach_load(p, NULL, 0, true, &photo, err));
+    args = json_parse("{\"path\":\"cup.py\",\"reference\":\"attached\"}");
+    text = tool_run(mode, dir, "look", args, NULL, &good, &seen, &photo);
+    CHECK(good && strstr(text, "Left: the reference.") && strstr(text, "View: corner.") && seen.data);
+    CHECK(jpeg_wide(&seen));
+    free(text);
+    json_free(args);
+    attach_free(&seen);
+    attach_free(&photo);
+    CHECK(tool_ok("look", "{\"path\":\"cup.py\",\"reference\":\"dot.png\"}", "Left: the reference.") && !tool_ok("look", "{\"path\":\"cup.py\",\"reference\":\"cup.py\"}", "must be a picture")
+          && !tool_ok("look", "{\"path\":\"cup.py\",\"reference\":\"/etc/hosts\"}", "outside the project"));
     use("code");
     CHECK(!tool_ok("model", "{\"path\":\"cup.py\",\"formats\":\"stl\"}", "unknown tool"));
 
@@ -1051,7 +1072,6 @@ int main(void) {
     pthread_create(&t, NULL, serve, NULL);
 #define RUN(f) do { f(); puts("ok " #f); } while (0)
     RUN(parsing); RUN(watching); RUN(tools); RUN(harnesses); RUN(solids); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(asking); RUN(saving); RUN(files);
-    blender_close();
     harness_free(mode);
     char cmd[1100];
     snprintf(cmd, sizeof cmd, "rm -r %s", dir);

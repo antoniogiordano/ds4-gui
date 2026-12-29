@@ -134,23 +134,27 @@ The ones of the app, each made from the one above it:
   - `model`: like `build`, and saves `.blend` too;
   - `look`: a picture from any angle, shown in the chat and given to the model if it can see. With `reference` it puts the
     last picture you attached, or an image of the project, next to the model to compare them;
-  - `blender`: Python in the open scene, to inspect or try things.
+  - `execute_blender_code`: Python in the open scene, to inspect or try things.
 
 In both, a `.blend`, `.glb` or `.obj` that you made or changed is never replaced.
 
-Blender opens a window that you can watch, and the app drives it through its MCP server, `mcp-for-blender`. It uses a port of its own, so a Blender of yours can stay
-open. Every `model` and `look` rebuilds the scene from the script: changes made by hand in that window are lost.
-To work by hand, open the saved `.blend` in your own Blender.
+Blender is only an MCP server, like any you can add yourself: `harnesses/blender/server.py`. It drives Blender through
+[mcp-for-blender](https://pypi.org/project/mcp-for-blender/), offers the tools of that server, and adds `model` and `look` to them. The
+pictures come back through MCP too, so the model sees them. The other tools of mcp-for-blender can be switched on in Chat > Harnesses…
 
-The scripts of `build`, Blender and its MCP server run in a macOS sandbox. Scripts and Blender can read the project but no other personal file in your home, write only to a temporary
-folder, and cannot use the network or start programs. The MCP server can only reach that Blender: its telemetry, downloads and
-paid cloud tools are cut off. `core/mcp.c` is a general MCP client; `core/blender.py` holds the ready-made functions (`box`,
-`lathe`, `tube`, `cut`, `join`, `color`...) for Blender, and `harnesses/3d-modeling/build.py` the same ones without it.
+It opens a window that you can watch, apart from a Blender of yours, which can stay open. Every `model` and `look` rebuilds the scene
+from the script: changes made by hand in that window are lost. To work by hand, open the saved `.blend` in your own Blender.
+
+The scripts of `build`, Blender and mcp-for-blender run in a macOS sandbox. Scripts and Blender can read the project but no other
+personal file in your home, write only to a temporary folder, and cannot use the network or start programs. mcp-for-blender can only
+reach that Blender: its telemetry, downloads and paid cloud tools are cut off. The ready-made functions (`box`, `lathe`, `tube`,
+`cut`, `join`, `color`...) are in `harnesses/blender/inside.py` for Blender, and in `harnesses/3d-modeling/build.py` without it.
 
 ## Permissions
 
 `list` and `read` run by themselves and stay inside the project. `write` and `edit` change project files without asking
-(can be turned off in the settings), except those in `.git`. `model` follows the same setting; `build`, `look` and `blender` never ask. `bash` always asks, and so do
+(can be turned off in the settings), except those in `.git`. The 3D tools never ask, because they run in a sandbox and write only
+the model files next to the script. `bash` always asks, and so do
 the commands and MCP tools of a harness, unless it says otherwise. `bash` runs with the permissions of your
 user and can leave the project: read the command before allowing it.
 
@@ -199,7 +203,7 @@ What we ask of a new one:
 **Harnesses of a project.** A folder in the project itself, shared with those who work on it. Since a harness can start
 programs, the app would first show what it runs and wait for a yes.
 
-**A sandbox for MCP servers.** Today only the one of Blender is locked in.
+**A sandbox for MCP servers.** Today only the one of Blender is locked in, by its own script.
 
 ## License
 

@@ -142,7 +142,7 @@ static size_t options_of(const json *args, const char *out[ASK_MAX]) {
     return n;
 }
 static void show_tool(agent *a, const call *c, const json *args, tool_status s, const char *output, const attachment *image) {
-    const char *name = buf_str(&c->name), *path = json_str(json_get(args, "path")), *cmd = json_str(json_get(args, strcmp(name, "blender") ? "command" : "code"));
+    const char *name = buf_str(&c->name), *path = json_str(json_get(args, "path")), *cmd = json_str(json_get(args, json_get(args, "code") ? "code" : "command"));
     bool edit = !strcmp(name, "edit");
     char *title = xstrdup(cmd ? cmd : path ? path : "");
     title[strcspn(title, "\n")] = 0;
@@ -424,13 +424,13 @@ static char *question(agent *a, const call *c, const json *args, tool_status *s)
     return buf_take(&b);
 }
 
-/* write, edit and model cannot leave the project. Files in .git can still run
+/* write and edit cannot leave the project. Files in .git can still run
  * commands later, through hooks and settings, so those are always asked. */
 static bool must_ask(agent *a, const char *name, const json *args) {
     const harness_tool *t = harness_find(a->h, name);
     if (!t || !t->ask) return false;           /* unknown: refused, not asked */
     if (t->kind != TOOL_NATIVE) return true;
-    if (!atomic_load(&a->auto_edit) || (strcmp(name, "write") && strcmp(name, "edit") && strcmp(name, "model"))) return true;
+    if (!atomic_load(&a->auto_edit) || (strcmp(name, "write") && strcmp(name, "edit"))) return true;
     const char *p = json_str(json_get(args, "path"));
     while (p && *p) {
         size_t n = strcspn(p, "/");

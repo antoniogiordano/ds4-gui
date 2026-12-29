@@ -71,7 +71,7 @@ static harness_command command_copy(const harness_command *c) {
     return o;
 }
 static harness_server server_copy(const harness_server *s) {
-    harness_server o = {.command = xstrdup(s->command), .ask = s->ask};
+    harness_server o = {.command = xstrdup(s->command), .ask = s->ask, .pictures = s->pictures};
     for (size_t i = 0; i < s->tool_count; i++) add(&o.tools, &o.tool_count, s->tools[i]);
     return o;
 }
@@ -156,7 +156,7 @@ static harness_file *read_from(int where, const char *id, char err[ERR_MAX]) {
         }
         for (const json *s = json_first(json_get(j, "mcp")); s; s = s->next) {
             const char *run = json_str(json_get(s, "command"));
-            harness_server one = {.command = xstrdup(run ? run : ""), .ask = asks(s)};
+            harness_server one = {.command = xstrdup(run ? run : ""), .ask = asks(s), .pictures = json_get(s, "pictures") && json_get(s, "pictures")->num};
             strings(json_get(s, "tools"), &one.tools, &one.tool_count);
             add_server(f, one);
         }
@@ -250,7 +250,7 @@ static void apply(harness *h, const harness_file *f, bool last) {
         for (size_t k = 0; k < s->tool_count; k++) {
             if (tool_native(s->tools[k], &description, &text, &ask)) { problem(h, "%s: \"%s\" is already a built-in tool", f->name, s->tools[k]); continue; }
             if (!valid_tool(s->tools[k])) { problem(h, "%s: \"%s\" cannot be the name of a tool", f->name, s->tools[k]); continue; }
-            put_tool(h, (harness_tool){.kind = TOOL_SERVER, .name = xstrdup(s->tools[k]), .description = xstrdup(""), .command = xstrdup(s->command), .ask = s->ask, .from = xstrdup(f->name)});
+            put_tool(h, (harness_tool){.kind = TOOL_SERVER, .name = xstrdup(s->tools[k]), .description = xstrdup(""), .command = xstrdup(s->command), .ask = s->ask, .pictures = s->pictures, .from = xstrdup(f->name), .folder = xstrdup(f->folder ? f->folder : "")});
         }
     }
 }
@@ -301,11 +301,11 @@ harness *harness_load(const char *id) {
 
 /* ---- Running the tools ---- */
 
-typedef struct harness_server_link { char *command; mcp *link; } server_link;
+typedef struct harness_server_link { char *command, *folder; mcp *link; } server_link;
 
 void harness_free(harness *h) {
     if (!h) return;
-    for (size_t i = 0; i < h->server_count; i++) { mcp_close(h->servers[i].link); free(h->servers[i].command); }
+    for (size_t i = 0; i < h->server_count; i++) { mcp_close(h->servers[i].link); free(h->servers[i].command); free(h->servers[i].folder); }
     for (size_t i = 0; i < h->tool_count; i++) tool_clear(&h->tools[i]);
     free(h->servers); free(h->tools);
     free(h->id); free(h->name); free(h->icon); free(h->welcome); free(h->inherited); free(h->prompt); free(h->problem);
@@ -328,26 +328,34 @@ static char **environment(char *const *vars, size_t count) {
     }
     return env;
 }
-static mcp *open_server(const char *command, const char *folder, atomic_bool *stop, char err[ERR_MAX]) {
-    char *argv[] = {"/bin/bash", "-c", (char *)command, NULL}, **env = environment(NULL, 0);
+/* home: the folder of the harness, for the scripts that come with it. */
+static mcp *open_server(const char *command, const char *home, const char *folder, atomic_bool *stop, char err[ERR_MAX]) {
+    char *argv[] = {"/bin/bash", "-c", (char *)command, NULL};
+    buf own = {0};
+    buf_printf(&own, "HARNESS=%s", home ? home : "");
+    char **env = environment(&own.p, 1);
     mcp *m = mcp_open(folder, argv, env, "/dev/null", CONNECT_MS, stop, err);
+    buf_free(&own);
     free(env[0]);
     free(env);
     return m;
 }
-static server_link *link_of(harness *h, const char *command) {
-    for (size_t i = 0; i < h->server_count; i++) if (!strcmp(h->servers[i].command, command)) return &h->servers[i];
+static bool same_server(const harness_tool *a, const harness_tool *b) {
+    return a->kind == TOOL_SERVER && b->kind == TOOL_SERVER && !strcmp(a->command, b->command) && !strcmp(a->folder, b->folder);
+}
+static server_link *link_of(harness *h, const harness_tool *t) {
+    for (size_t i = 0; i < h->server_count; i++) if (!strcmp(h->servers[i].command, t->command) && !strcmp(h->servers[i].folder, t->folder)) return &h->servers[i];
     h->servers = xrealloc(h->servers, (h->server_count + 1) * sizeof *h->servers);
-    h->servers[h->server_count] = (server_link){.command = xstrdup(command)};
+    h->servers[h->server_count] = (server_link){.command = xstrdup(t->command), .folder = xstrdup(t->folder)};
     return &h->servers[h->server_count++];
 }
-typedef struct { harness *h; const char *command; } offered;
+typedef struct { harness *h; const harness_tool *from; } offered;
 static void on_offer(void *ctx, const json *tool) {
     offered *o = ctx;
     const char *name = json_str(json_get(tool, "name")), *d = json_str(json_get(tool, "description"));
     for (size_t i = 0; name && i < o->h->tool_count; i++) {
         harness_tool *t = &o->h->tools[i];
-        if (t->kind != TOOL_SERVER || strcmp(t->name, name) || strcmp(t->command, o->command)) continue;
+        if (strcmp(t->name, name) || !same_server(t, o->from)) continue;
         const json *schema = json_get(tool, "inputSchema");
         buf b = {0};
         buf_puts(&b, "{\"type\":\"function\",\"function\":{\"name\":");
@@ -366,21 +374,22 @@ static void on_offer(void *ctx, const json *tool) {
 void harness_connect(harness *h, const char *folder, atomic_bool *stop, buf *notes) {
     for (size_t i = 0; i < h->tool_count && !(stop && atomic_load(stop)); i++) {
         if (h->tools[i].kind != TOOL_SERVER) continue;
-        const char *command = h->tools[i].command;
-        server_link *s = link_of(h, command);
+        const harness_tool *t = &h->tools[i];
+        const char *command = t->command;
+        server_link *s = link_of(h, t);
         if (s->link) continue;
         bool tried = false;                    /* once for each server, not for each of its tools */
-        for (size_t k = 0; k < i; k++) if (h->tools[k].kind == TOOL_SERVER && !strcmp(h->tools[k].command, command)) tried = true;
+        for (size_t k = 0; k < i; k++) if (same_server(&h->tools[k], t)) tried = true;
         if (tried) continue;
         char err[ERR_MAX] = "";
-        for (size_t k = 0; k < h->tool_count; k++) if (h->tools[k].kind == TOOL_SERVER && !strcmp(h->tools[k].command, command)) { free(h->tools[k].json); h->tools[k].json = NULL; }
-        if (!(s->link = open_server(command, folder, stop, err)) || !mcp_tools(s->link, CONNECT_MS, stop, on_offer, &(offered){h, command}, err)) {
+        for (size_t k = 0; k < h->tool_count; k++) if (same_server(&h->tools[k], t)) { free(h->tools[k].json); h->tools[k].json = NULL; }
+        if (!(s->link = open_server(command, t->folder, folder, stop, err)) || !mcp_tools(s->link, CONNECT_MS, stop, on_offer, &(offered){h, t}, err)) {
             mcp_close(s->link);
             s->link = NULL;
             buf_printf(notes, "%sThe MCP server \"%s\" did not start, so its tools are missing: %s", notes->len ? "\n" : "", command, err);
             continue;
         }
-        for (size_t k = 0; k < h->tool_count; k++) if (h->tools[k].kind == TOOL_SERVER && !strcmp(h->tools[k].command, command) && !h->tools[k].json)
+        for (size_t k = 0; k < h->tool_count; k++) if (same_server(&h->tools[k], t) && !h->tools[k].json)
             buf_printf(notes, "%sThe MCP server \"%s\" has no tool called \"%s\"", notes->len ? "\n" : "", command, h->tools[k].name);
     }
 }
@@ -425,15 +434,21 @@ static bool run_command(const harness_tool *t, const char *folder, const json *a
     json_free(j);
     return ok;
 }
-bool harness_run(harness *h, const harness_tool *t, const char *folder, const json *args, atomic_bool *stop, buf *text, buf *picture, char err[ERR_MAX]) {
+bool harness_run(harness *h, const harness_tool *t, const char *folder, const json *args, const attachment *given, atomic_bool *stop, buf *text, buf *picture, char err[ERR_MAX]) {
     *err = 0;
     if (t->kind == TOOL_COMMAND) return run_command(t, folder, args, stop, text, err);
-    server_link *s = link_of(h, t->command);
-    if (!s->link && !(s->link = open_server(t->command, folder, stop, err))) return false; /* it had quit */
-    buf a = {0};
+    server_link *s = link_of(h, t);
+    if (!s->link && !(s->link = open_server(t->command, t->folder, folder, stop, err))) return false; /* it had quit */
+    buf a = {0}, meta = {0};
     json_write(&a, args);
-    bool ok = mcp_call(s->link, t->name, a.p, CALL_MS, stop, text, picture, err);
+    if (t->pictures && given && given->data) {
+        buf_puts(&meta, "{\"ds4-gui/picture\":{\"mimeType\":\"image/jpeg\",\"data\":\"");
+        buf_base64(&meta, given->data, given->len);
+        buf_puts(&meta, "\"}}");
+    }
+    bool ok = mcp_call(s->link, t->name, a.p, meta.p, CALL_MS, stop, text, picture, err);
     buf_free(&a);
+    buf_free(&meta);
     if (!ok && !mcp_alive(s->link)) { mcp_close(s->link); s->link = NULL; }
     return ok;
 }
@@ -442,8 +457,8 @@ static void on_line(void *ctx, const json *tool) {
     if (d) d += strspn(d, " \t\r\n");
     if (name) buf_printf(ctx, "%s\t%.*s\n", name, d ? (int)strcspn(d, "\r\n") : 0, d ? d : "");
 }
-bool harness_ask_server(const char *command, const char *folder, atomic_bool *stop, buf *lines, char err[ERR_MAX]) {
-    mcp *m = open_server(command, folder, stop, err);
+bool harness_ask_server(const char *command, const char *home, const char *folder, atomic_bool *stop, buf *lines, char err[ERR_MAX]) {
+    mcp *m = open_server(command, home, folder, stop, err);
     bool ok = m && mcp_tools(m, CONNECT_MS, stop, on_line, lines, err);
     mcp_close(m);
     return ok;
@@ -600,7 +615,7 @@ bool harness_save(harness_file *f, char err[ERR_MAX]) {
         buf_json(&b, s->command);
         buf_puts(&b, ",\n      \"tools\": [");
         for (size_t k = 0; k < s->tool_count; k++) { if (k) buf_puts(&b, ", "); buf_json(&b, s->tools[k]); }
-        buf_printf(&b, "], \"approval\": \"%s\" }%s", s->ask ? "ask" : "never", i + 1 == f->server_count ? "\n  ]" : "");
+        buf_printf(&b, "]%s, \"approval\": \"%s\" }%s", s->pictures ? ", \"pictures\": true" : "", s->ask ? "ask" : "never", i + 1 == f->server_count ? "\n  ]" : "");
     }
     buf_puts(&b, "\n}\n");
     char p[PATH_MAX];
