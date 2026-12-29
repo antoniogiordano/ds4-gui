@@ -243,7 +243,7 @@ static NSArray<NSString *> *linesOf(NSString *s) {
     (void)t; (void)c;
     const harness_entry *e = &_all[r];
     NSTableCellView *cell = [NSTableCellView new];
-    NSImageView *icon = [NSImageView imageViewWithImage:symbol(e->problem ? @"exclamationmark.triangle" : str(e->icon), @"")];
+    NSImageView *icon = [NSImageView imageViewWithImage:harnessIcon(e->problem ? @"exclamationmark.triangle" : str(e->icon), @"")];
     [icon.widthAnchor constraintEqualToConstant:22].active = YES;
     NSTextField *name = oneLine(str(e->name), [NSFont systemFontOfSize:13], NSColor.labelColor);
     name.toolTip = strOrNil(e->problem);

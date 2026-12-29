@@ -1,7 +1,7 @@
 {
   "name": "Blender",
   "extends": "3d-modeling",
-  "icon": "cube.transparent",
+  "icon": "org.blenderfoundation.blender",
   "without": ["build"],
   "mcp": [
     { "command": "bash \"$HARNESS/server.sh\"",

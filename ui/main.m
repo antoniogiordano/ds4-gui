@@ -38,6 +38,16 @@ static NSTextField *oneLine(NSString *s, NSFont *font, NSColor *color) {
 static NSImage *symbol(NSString *name, NSString *about) {
     return [NSImage imageWithSystemSymbolName:name accessibilityDescription:about] ?: [NSImage imageWithSystemSymbolName:@"terminal" accessibilityDescription:about];
 }
+// The icon of a harness: an SF Symbol, or the bundle id of an installed app, which lends its own.
+static NSImage *harnessIcon(NSString *name, NSString *about) {
+    NSImage *im = [NSImage imageWithSystemSymbolName:name accessibilityDescription:about];
+    NSURL *app = im || !name.length ? nil : [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:name];
+    if (!app) return im ?: symbol(@"app.dashed", about);
+    im = [[NSWorkspace.sharedWorkspace iconForFile:app.path] copy];
+    im.size = NSMakeSize(16, 16);
+    im.accessibilityDescription = about;
+    return im;
+}
 static NSStackView *column(CGFloat gap) {
     NSStackView *s = [NSStackView new];
     s.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -998,7 +1008,7 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     (void)t; (void)c;
     SideItem *i = _list[(NSUInteger)r];
     NSTableCellView *cell = [NSTableCellView new];
-    NSImage *im = !i.file ? symbol(@"folder", @"Folder") : symbol(_known[i.harness][1] ?: @"questionmark", _known[i.harness][0] ?: i.harness);
+    NSImage *im = !i.file ? symbol(@"folder", @"Folder") : harnessIcon(_known[i.harness][1] ?: @"questionmark", _known[i.harness][0] ?: i.harness);
     NSImageView *icon = [NSImageView imageViewWithImage:im];
     icon.contentTintColor = NSColor.secondaryLabelColor;
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:i.file ? 10 : 11 weight:NSFontWeightRegular];
@@ -1171,7 +1181,7 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:str(all[i].name) action:nil keyEquivalent:@""];
         item.representedObject = str(all[i].id);
         item.indentationLevel = all[i].depth;
-        item.image = symbol(all[i].problem ? @"exclamationmark.triangle" : str(all[i].icon), @"");
+        item.image = harnessIcon(all[i].problem ? @"exclamationmark.triangle" : str(all[i].icon), @"");
         item.toolTip = strOrNil(all[i].problem);
         item.enabled = !all[i].problem;
         [_harness.menu addItem:item];

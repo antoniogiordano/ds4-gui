@@ -203,6 +203,8 @@ static NSSplitViewItem *side0(NSSplitViewController *s);
     _working = nil; _chat.busy = NO;
     [self clearLog];                             // a new chat: the session can be chosen
     CHECK(!_start.hidden && _harness.numberOfItems == 7 && [_harness itemAtIndex:2].indentationLevel == 2);
+    if ([NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"org.blenderfoundation.blender"]) CHECK(![_harness itemAtIndex:3].image.template && [_harness itemAtIndex:3].image.size.width == 16); // the icon of the app
+    CHECK([_harness itemAtIndex:2].image.template && harnessIcon(@"no.such.app", @"").template && harnessIcon(@"", @""));
     [_harness selectItemAtIndex:2];
     _model.online = _model.vision = true;
     [self harnessChanged:nil];
@@ -365,7 +367,7 @@ static NSString *saved(NSString *dir, NSString *folder, const char *title, const
     for (NSString *d in @[cups, site]) CHECK([fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]);
     [self readList];
     CHECK(!_list.count);                         // nobody wrote anything yet
-    NSString *a = saved(_chatsDir, cups, "A cup with a handle", "3d-modeling"), *b = saved(_chatsDir, site, "Fix the login page of the site, which breaks on small screens", "code"), *c = saved(_chatsDir, cups, "A phone stand", "3d-modeling");
+    NSString *a = saved(_chatsDir, cups, "A cup with a handle", "3d-modeling"), *b = saved(_chatsDir, site, "Fix the login page of the site, which breaks on small screens", "code"), *c = saved(_chatsDir, cups, "A phone stand", "blender");
     NSArray *files = @[a, b, c];
     for (NSUInteger i = 0; i < 3; i++) CHECK([fm setAttributes:@{NSFileModificationDate: [NSDate dateWithTimeIntervalSinceNow:(double)i * 10 - 100]} ofItemAtPath:files[i] error:nil]);
     [self readList];

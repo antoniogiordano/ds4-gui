@@ -33,7 +33,7 @@ harness is gone can be read but not go on. The name on screen can change at any 
 | `without` | inherited tools to take away, of any kind |
 | `commands` | shell commands to offer as tools |
 | `mcp` | MCP servers |
-| `icon` | an [SF Symbol](https://developer.apple.com/sf-symbols/), inherited when missing |
+| `icon` | an [SF Symbol](https://developer.apple.com/sf-symbols/), or the bundle id of an installed app to use its icon, like `org.blenderfoundation.blender`; inherited when missing |
 | `welcome` | text of the empty screen, inherited when missing |
 
 ## Instructions
