@@ -266,3 +266,20 @@ const json *json_get(const json *o, const char *key) {
 const json *json_first(const json *a) { return a && a->type == JSON_ARR ? a->child : NULL; }
 const char *json_str(const json *j) { return j && j->type == JSON_STR ? j->str : NULL; }
 double json_num(const json *j, double def) { return j && j->type == JSON_NUM ? j->num : def; }
+void json_write(buf *b, const json *j) {
+    if (!j) { buf_puts(b, "{}"); return; }
+    switch (j->type) {
+    case JSON_NULL: buf_puts(b, "null"); break;
+    case JSON_BOOL: buf_puts(b, j->num ? "true" : "false"); break;
+    case JSON_NUM: buf_printf(b, "%.17g", j->num); break;
+    case JSON_STR: buf_json(b, j->str); break;
+    case JSON_ARR: case JSON_OBJ:
+        buf_puts(b, j->type == JSON_ARR ? "[" : "{");
+        for (const json *c = j->child; c; c = c->next) {
+            if (c != j->child) buf_puts(b, ",");
+            if (j->type == JSON_OBJ) { buf_json(b, c->key); buf_puts(b, ":"); }
+            json_write(b, c);
+        }
+        buf_puts(b, j->type == JSON_ARR ? "]" : "}");
+    }
+}

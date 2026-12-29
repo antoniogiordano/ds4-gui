@@ -1,0 +1,6 @@
+{
+  "name": "Files",
+  "icon": "folder",
+  "welcome": "What shall we do with these files?\nAsk to find, write or change something, or drop images and files here.",
+  "tools": ["ask", "list", "read", "write", "edit"]
+}

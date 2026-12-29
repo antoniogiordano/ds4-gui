@@ -1,0 +1,7 @@
+{
+  "name": "Code",
+  "extends": "files",
+  "icon": "chevron.left.forwardslash.chevron.right",
+  "welcome": "What shall we do?\nAsk for a change to the project, or drop images and files here.",
+  "tools": ["bash"]
+}

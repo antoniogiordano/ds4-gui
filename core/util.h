@@ -39,5 +39,6 @@ void json_free(json *j);
 const json *json_get(const json *obj, const char *key);
 const json *json_first(const json *arr);
 const char *json_str(const json *j);           /* NULL unless a string */
+void json_write(buf *b, const json *j);          /* the opposite of json_parse; NULL is {} */
 double json_num(const json *j, double def);
 #endif

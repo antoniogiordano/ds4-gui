@@ -32,6 +32,9 @@ static NSSplitViewItem *side0(NSSplitViewController *s);
     [NSUserDefaults.standardUserDefaults registerDefaults:@{@"think": @(THINK_HIGH), @"opening": @"", @"autoEdit": @YES}];
     _port = 1;
     _stick = YES;
+    NSString *own = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    harness_dirs("harnesses", own.fileSystemRepresentation);
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"harness"];
     [self buildMenu];
     [self buildWindow];
     [_window orderOut:nil];
@@ -158,7 +161,7 @@ static NSSplitViewItem *side0(NSSplitViewController *s);
     Event *a = [Event new]; a.type = EV_APPEND; a.number = 1001; a.field = FIELD_REASONING; a.text = @"thinking";
     [self handle:a from:_chat];
     a.field = FIELD_TEXT;
-    for (NSString *s in @[@"## Title\nText **strong** con `co", @"says` and [link](https://example.com) [no](file:///etc)\n- one\n- two\n\n```js\nconst a = 1;", @"\n```\nend"]) { a.text = s; [self handle:a from:_chat]; }
+    for (NSString *s in @[@"## Title\nText **strong** with `co", @"says` and [link](https://example.com) [no](file:///etc)\n- one\n- two\n\n```js\nconst a = 1;", @"\n```\nend"]) { a.text = s; [self handle:a from:_chat]; }
     _working = _chat; _chat.busy = YES;
     Event *t = event(1002, ITEM_TOOL);
     t.name = @"bash"; t.title = @"make test"; t.detail = [@"" stringByPaddingToLength:4000 withString:@"make test && " startingAtIndex:0]; t.status = TOOL_WAITING;
@@ -199,11 +202,11 @@ static NSSplitViewItem *side0(NSSplitViewController *s);
     CHECK([NSFileManager.defaultManager createDirectoryAtPath:deep withIntermediateDirectories:YES attributes:nil error:nil]);
     _working = nil; _chat.busy = NO;
     [self clearLog];                             // a new chat: the session can be chosen
-    CHECK(!_start.hidden && _mode.segmentCount == 2 && [_mode labelForSegment:1].length);
-    _mode.selectedSegment = 1;
+    CHECK(!_start.hidden && _harness.numberOfItems == 7 && [_harness itemAtIndex:2].indentationLevel == 2);
+    [_harness selectItemAtIndex:2];
     _model.online = _model.vision = true;
-    [self modeChanged:nil];
-    CHECK([self mode] == MODE_3D && agent_get_mode(_chat.agent) == MODE_3D && [_window.subtitle hasPrefix:@"3D Modeling"] && [_empty.stringValue containsString:@"model"]);
+    [self harnessChanged:nil];
+    CHECK(!strcmp(agent_harness(_chat.agent)->id, "3d-modeling") && [_window.subtitle hasPrefix:@"3D Modeling"] && [_empty.stringValue containsString:@"model"]);
     [root layoutSubtreeIfNeeded];
     NSBitmapImageRep *first = [root bitmapImageRepForCachingDisplayInRect:root.bounds];
     [root cacheDisplayInRect:root.bounds toBitmapImageRep:first];
@@ -214,7 +217,7 @@ static NSSplitViewItem *side0(NSSplitViewController *s);
     [self handle:seen from:_chat];
     [root layoutSubtreeIfNeeded];
     CHECK(_start.hidden && _chat.rows[@2000].view.frame.size.height > 420); // the picture is in sight
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"mode"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"harness"];
     [_window setContentSize:NSMakeSize(460, 700)];
     _folder.stringValue = deep;
     [root layoutSubtreeIfNeeded];
@@ -235,6 +238,8 @@ static NSSplitViewItem *side0(NSSplitViewController *s);
     }
     [pb releaseGlobally];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"details"];
+    [self harnessTest:out];
+    [NSFileManager.defaultManager removeItemAtPath:own error:nil];
     [self chatsTest:tmp out:out];
     [NSUserDefaults.standardUserDefaults setObject:kept forKey:@"folder"];
     [_chat close];
@@ -248,7 +253,7 @@ static NSSplitViewItem *side0(NSSplitViewController *s);
     [v cacheDisplayInRect:v.bounds toBitmapImageRep:r];
     [[r representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
 }
-static NSString *saved(NSString *dir, NSString *folder, const char *title, agent_mode mode) {
+static NSString *saved(NSString *dir, NSString *folder, const char *title, const char *mode) {
     char err[ERR_MAX] = "", *file = NULL;
     int fd = chat_create(dir.fileSystemRepresentation, folder.fileSystemRepresentation, title, mode, &file, err);
     CHECK(fd >= 0);
@@ -262,13 +267,105 @@ static NSString *saved(NSString *dir, NSString *folder, const char *title, agent
     free(file);
     return s;
 }
+- (void)harnessTest:(NSString *)out {
+    [self clearLog];
+    [_harness selectItemAtIndex:_harness.numberOfItems - 1]; // Edit Harnesses…
+    [self harnessChanged:nil];
+    Harnesses *w = _harnesses;
+    NSWindow *window = [w valueForKey:@"_window"];
+    NSTableView *table = [w valueForKey:@"_table"];
+    NSButton *own = [w valueForKey:@"_own"];
+    NSTextView *prompt = [w valueForKey:@"_prompt"];
+    NSStackView *tools = [w valueForKey:@"_tools"];
+    [window orderOut:nil];
+    CHECK([_harness.selectedItem.representedObject length] && table.numberOfRows == 5 && [own.title isEqualToString:@"Customize"] && !prompt.editable);
+    NSInteger (^row)(NSString *) = ^NSInteger(NSString *name) {
+        for (NSInteger i = 0; i < table.numberOfRows; i++) if ([((NSTableCellView *)[w tableView:table viewForTableColumn:nil row:i]).textField.stringValue isEqualToString:name]) return i;
+        return -1;
+    };
+    NSButton * (^tool)(NSString *) = ^NSButton *(NSString *name) {
+        for (NSStackView *l in tools.arrangedSubviews) if ([((NSButton *)l.arrangedSubviews[0]).title isEqualToString:name]) return l.arrangedSubviews[0];
+        return nil;
+    };
+    [table selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row(@"Python")] byExtendingSelection:NO];
+    CHECK(tool(@"test") && !tool(@"test").enabled && !tool(@"look"));
+    [w create:@"Django" from:@"python" customize:NO];
+    CHECK(table.numberOfRows == 6 && table.selectedRow == row(@"Django") && prompt.editable && tool(@"look").state == NSControlStateValueOff && tool(@"bash").enabled);
+    CHECK(_harness.numberOfItems == 8 && [_harness itemAtIndex:5].indentationLevel == 3); // the start screen follows
+    [_harness selectItemAtIndex:5];
+    [self harnessChanged:nil];
+    prompt.string = @"Use Django.";
+    [w textDidChange:[NSNotification notificationWithName:@"x" object:nil]];
+    [tool(@"bash") performClick:nil];            // saves the text first
+    const harness *h = agent_harness(_chat.agent);
+    CHECK(!strcmp(h->id, "django") && strstr(h->prompt, "Use Django.") && strstr(h->prompt, "Use uv") && !harness_find(h, "bash") && harness_find(h, "test"));
+    CHECK(tool(@"bash").state == NSControlStateValueOff && [prompt.string isEqualToString:@"Use Django."]);
+    [window setContentSize:NSMakeSize(900, 760)];
+    [((NSButton *)[w valueForKey:@"_showInherited"]) performClick:nil];
+    [window.contentView layoutSubtreeIfNeeded];
+    [window.contentView layoutSubtreeIfNeeded];
+    CHECK(window.contentView.frame.size.height > 700);
+    window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    window.backgroundColor = NSColor.windowBackgroundColor;
+    NSBitmapImageRep *r = [window.contentView bitmapImageRepForCachingDisplayInRect:window.contentView.bounds];
+    [window.contentView cacheDisplayInRect:window.contentView.bounds toBitmapImageRep:r];
+    [[r representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[out stringByAppendingString:@"/ui-harnesses.png"] atomically:YES];
+    // The two forms: what is typed ends up in the harness.
+    for (int k = 0; k < 2; k++) {
+        if (k) [w addServer:nil]; else [w addCommand:nil];
+        NSWindow *sheet = window.attachedSheet;
+        CHECK(sheet);
+        NSMutableArray<NSTextField *> *fields = [NSMutableArray new];
+        NSMutableArray<NSButton *> *buttons = [NSMutableArray new];
+        NSMutableArray<NSView *> *todo = [NSMutableArray arrayWithObject:sheet.contentView];
+        while (todo.count) {
+            NSView *v = todo.lastObject;
+            [todo removeLastObject];
+            [todo addObjectsFromArray:v.subviews];
+            if ([v isKindOfClass:NSTextField.class] && ((NSTextField *)v).editable) [fields addObject:(NSTextField *)v];
+            if ([v isKindOfClass:NSButton.class]) [buttons addObject:(NSButton *)v];
+        }
+        [fields sortUsingComparator:^(NSView *x, NSView *y) { return [@(y.frame.origin.y) compare:@(x.frame.origin.y)]; }];
+        NSButton * (^button)(NSString *) = ^NSButton *(NSString *t) { for (NSButton *b in buttons) if ([b.title isEqualToString:t]) return b; return nil; };
+        CHECK(fields.count == (k ? 1 : 4));
+        if (!k) {
+            NSTextView *typing = [NSTextView new];
+            CHECK([w control:fields[3] textView:typing doCommandBySelector:@selector(insertNewline:)] && [typing.string isEqualToString:@"\n"] && ![w control:fields[0] textView:typing doCommandBySelector:@selector(insertNewline:)]);
+            fields[0].stringValue = @"lint"; fields[1].stringValue = @"Check the style."; fields[2].stringValue = @"ruff check \"$path\""; fields[3].stringValue = @"path: a file\nlevel : how strict";
+        } else {
+            fields[0].stringValue = @"read -r l; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; read -r l; read -r l; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"look_up\",\"description\":\"Finds a page\"},{\"name\":\"other\"}]}}'; sleep 5";
+            [button(@"List Its Tools") performClick:nil];
+            spin(^{ return button(@"List Its Tools").enabled; });
+            [todo addObject:sheet.contentView];
+            while (todo.count) { NSView *v = todo.lastObject; [todo removeLastObject]; [todo addObjectsFromArray:v.subviews]; if ([v isKindOfClass:NSButton.class]) [buttons addObject:(NSButton *)v]; }
+            CHECK(button(@"look_up") && button(@"other"));
+            button(@"look_up").state = NSControlStateValueOn;
+        }
+        [sheet.contentView layoutSubtreeIfNeeded];
+        NSBitmapImageRep *f = [sheet.contentView bitmapImageRepForCachingDisplayInRect:sheet.contentView.bounds];
+        [sheet.contentView cacheDisplayInRect:sheet.contentView.bounds toBitmapImageRep:f];
+        [[f representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[out stringByAppendingFormat:@"/ui-form-%d.png", k] atomically:YES];
+        [button(@"Add") performClick:nil];
+        spin(^{ return (BOOL)!window.attachedSheet; });
+        spin(^{ return (BOOL)(tool(k ? @"look_up" : @"lint") != nil); });
+    }
+    harness *made = harness_load("django");
+    CHECK(!made->problem && !harness_find(made, "other") && harness_find(made, "look_up")->ask && !strcmp(harness_find(made, "lint")->command, "ruff check \"$path\"") && strstr(harness_find(made, "lint")->json, "\"level\":{\"type\":\"string\",\"description\":\"how strict\"}"));
+    harness_free(made);
+    NSPopUpButton *extends = [w valueForKey:@"_extends"];
+    [table selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row(@"Python")] byExtendingSelection:NO];
+    [own performClick:nil];                      // Customize
+    CHECK([own.title isEqualToString:@"Restore Original"] && !extends.enabled && table.numberOfRows == 6);
+    [window close];
+    [self clearLog];
+}
 - (void)chatsTest:(NSString *)tmp out:(NSString *)out {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *cups = [tmp stringByAppendingPathComponent:@"cups"], *site = [tmp stringByAppendingPathComponent:@"site"];
     for (NSString *d in @[cups, site]) CHECK([fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]);
     [self readList];
     CHECK(!_list.count);                         // nobody wrote anything yet
-    NSString *a = saved(_chatsDir, cups, "A cup with a handle", MODE_3D), *b = saved(_chatsDir, site, "Fix the login page of the site, which breaks on small screens", MODE_CODE), *c = saved(_chatsDir, cups, "A phone stand", MODE_3D);
+    NSString *a = saved(_chatsDir, cups, "A cup with a handle", "3d-modeling"), *b = saved(_chatsDir, site, "Fix the login page of the site, which breaks on small screens", "code"), *c = saved(_chatsDir, cups, "A phone stand", "3d-modeling");
     NSArray *files = @[a, b, c];
     for (NSUInteger i = 0; i < 3; i++) CHECK([fm setAttributes:@{NSFileModificationDate: [NSDate dateWithTimeIntervalSinceNow:(double)i * 10 - 100]} ofItemAtPath:files[i] error:nil]);
     [self readList];
@@ -279,7 +376,7 @@ static NSString *saved(NSString *dir, NSString *folder, const char *title, agent
 
     [_side selectRowIndexes:[NSIndexSet indexSetWithIndex:2] byExtendingSelection:NO]; // as a click does
     spin(^{ return (BOOL)(self->_chat.rows.count == 2); });
-    CHECK([_chat.file isEqualToString:a] && _start.hidden && [self mode] == MODE_3D && _chat.tokens == 1234 && [_window.title isEqualToString:@"cups"] && _side.selectedRow == 2);
+    CHECK([_chat.file isEqualToString:a] && _start.hidden && !strcmp(agent_harness(_chat.agent)->id, "3d-modeling") && _chat.tokens == 1234 && [_window.title isEqualToString:@"cups"] && _side.selectedRow == 2);
     Chat *working = _chat;
     _working = _chat; _chat.busy = YES;
     _model.online = true;
@@ -334,12 +431,12 @@ static NSString *saved(NSString *dir, NSString *folder, const char *title, agent
     picks = [ask valueForKey:@"_picks"];
     [picks[0] performClick:nil];
     [picks[2] performClick:nil];
-    ((NSTextField *)[ask valueForKey:@"_other"]).stringValue = @" e un heart ";
+    ((NSTextField *)[ask valueForKey:@"_other"]).stringValue = @" and a heart ";
     [ask controlTextDidChange:[NSNotification notificationWithName:@"" object:nil]];
     [_window setContentSize:NSMakeSize(1100, 700)];
     [self picture:[out stringByAppendingString:@"/ui-ask.png"]];
     [(NSButton *)[ask valueForKey:@"_ok"] performClick:nil];
-    CHECK(answers == 2 && got == 5 && [text isEqualToString:@"e un heart"]);
+    CHECK(answers == 2 && got == 5 && [text isEqualToString:@"and a heart"]);
     q.number = 50; q.status = TOOL_OK; q.output = @"The user chose: \"White\"";
     [self handle:q from:working];
     q.number = 51;

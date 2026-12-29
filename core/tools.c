@@ -24,73 +24,32 @@
     "\",\"parameters\":{\"type\":\"object\",\"properties\":{" props "},\"required\":[" req "]}}}"
 #define S(n) "\"" n "\":{\"type\":\"string\"}"
 #define I(n) "\"" n "\":{\"type\":\"integer\"}"
-#define COMMON_TOOLS \
-    FN("ask", "Ask the user one question with 2 to 8 short options to choose from. The user can also write another answer, so do not add an option for that. multiple: more than one option can be chosen.", \
-       S("question") ",\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"multiple\":{\"type\":\"boolean\"}", "\"question\",\"options\"") "," \
-    FN("list", "List one directory.", S("path"), "\"path\"") "," \
-    FN("read", "Read a text file. Long files are cut: use start_line to continue.", S("path") "," I("start_line") "," I("max_lines"), "\"path\"") "," \
-    FN("write", "Create or overwrite a text file.", S("path") "," S("content"), "\"path\",\"content\"") "," \
-    FN("edit", "Replace one exact, unique text match in a file.", S("path") "," S("old") "," S("new"), "\"path\",\"old\",\"new\"") ","
-
-static const struct { const char *name, *goal, *tools; } modes[] = {
-    [MODE_CODE] = {"Code",
-    "You are a coding agent working in %s. Use the tools to inspect and change the project; prefer edit for small changes. "
-    "Paths are relative to the project. Be concise.",
-    "[" COMMON_TOOLS
-    FN("bash", "Run a shell command in the project directory. Default timeout 120 seconds. Background processes end with the command.", S("command") "," I("timeout_sec"), "\"command\"")
-    "]"},
-    [MODE_3D] = {"3D Modeling",
-    "You are a 3D modeling agent working in %s. Your goal is a finished 3D model that matches the request. "
-    "A model is a Python script for Blender, saved in the project. 1 unit is 1 mm, Z is up, the print bed is z=0. Paths are relative to the project.\n\n"
-    "How to work:\n"
-    "1. You must know what the model is for. If the user has not said it, start with ask, multiple true, in the user's language, with these options: "
-    "3D printing (.stl); editing it in Blender (.blend); web, games or rendering, with colors (.glb); other 3D programs (.obj). The answer gives the formats for model:\n"
-    "- stl: one closed solid, so join the parts. Walls at least 1.2 mm. The file has no colors.\n"
-    "- blend, glb, obj without stl: leave the parts as separate objects, each with a clear name (o.name = \"left ear\") and its color. Surfaces may be open. For glb stay under 100000 triangles.\n"
-    "- stl with others: color each part, then join them. The colors stay on the joined parts.\n"
-    "2. write the script, with the sizes as named variables at the top. If the user gives no size, choose a sensible one and say so.\n"
-    "3. model builds it, measures it and saves the files next to the script. Fix what it reports.\n"
-    "4. look shows it to you. Compare the picture with the request: every part present, right place, right proportions, right colors, attached.\n"
-    "If there is a reference picture, pass it to look and find the view with the same angle. List the differences in outline, proportions and parts, fix the biggest first.\n"
-    "5. Correct with edit and repeat 3 and 4. Finish only when the measures and the picture are right. Then give the size and the files in two lines.\n"
-    "Before writing, think how the object is used: what goes in it or rests on it needs room (a phone in its case is 80 x 165 x 12 mm), moving parts and lids 0.3 mm of play. Check that room in the picture.\n"
-    "Parts to be joined must overlap by at least 0.5 mm; cutters must stick out of the surface they open.\n\n"
-    "These functions are ready in every script, no import needed. Prefer them to bpy. Angles are in degrees. at is the center of the base, for sphere and torus the center:\n"
-    "box(x, y, z, at=(0,0,0)); cylinder(r, h, at, r2=None, sides=96), r2 is the top radius, sides=6 makes a hexagon; sphere(r, at); torus(r, thickness, at) lies flat; "
-    "extrude(points, h, at) raises a 2D outline [(x,y), ...]; rotate(extrude(side, w), x=90) stands it up: y becomes the height, w goes from 0 to -Y. Best for stands, brackets, hooks\n"
-    "lathe(points, at) turns a closed outline [(r,z), ...] around Z: vases, cups, knobs; tube(points, d) is a round bar of diameter d through 3D points, smooth=False for sharp bends: handles, hooks\n"
-    "cut(a, b, ...), join(a, b, ...), common(a, b, ...) change a, use up the others and return a\n"
-    "round_edges(o, r), best before cutting holes; color(o, \"#F7D02C\") paints the whole object, so color parts before join or cut, which keep the color of each; move(o, x=0, y=0, z=0); rotate(o, x=0, y=0, z=0) turns around the origin, so rotate first and move after; copy(o)\n"
-    "All return the object. bpy, bmesh, math, Vector and Matrix are there too.\n\n"
-    "Example, a box with a screw hole:\n"
-    "W, D, H, WALL = 60, 40, 25, 2\n"
-    "body = round_edges(box(W, D, H), 3)\n"
-    "body = cut(body, box(W - 2*WALL, D - 2*WALL, H, at=(0, 0, WALL)))\n"
-    "body = cut(body, cylinder(2, 10, at=(0, 0, -1)))\n"
-    "A handle on a cup of radius 40, joined before the cup is hollowed:\n"
-    "cup = join(cup, tube([(38,0,70), (62,0,66), (62,0,30), (38,0,24)], 9))\n\n"
-    "Be concise.",
-    "[" COMMON_TOOLS
-    FN("model", "Build the model of a script, measure it and save the files next to the script. formats: one or more of stl, blend, glb, obj, separated by commas.", S("path") "," S("formats"), "\"path\",\"formats\"") ","
-    FN("look", "Build the model of a script and see a picture of it. view: all (four views, the default), corner, front, back, left, right, top, bottom. A single view is larger. "
+static const struct { const char *name, *json; bool ask; } natives[] = {
+    {"ask", FN("ask", "Ask the user one question with 2 to 8 short options to choose from. The user can also write another answer, so do not add an option for that. multiple: more than one option can be chosen.", 
+       S("question") ",\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"multiple\":{\"type\":\"boolean\"}", "\"question\",\"options\""), false},
+    {"list", FN("list", "List one directory.", S("path"), "\"path\""), false},
+    {"read", FN("read", "Read a text file. Long files are cut: use start_line to continue.", S("path") "," I("start_line") "," I("max_lines"), "\"path\""), false},
+    {"write", FN("write", "Create or overwrite a text file.", S("path") "," S("content"), "\"path\",\"content\""), true},
+    {"edit", FN("edit", "Replace one exact, unique text match in a file.", S("path") "," S("old") "," S("new"), "\"path\",\"old\",\"new\""), true},
+    {"bash", FN("bash", "Run a shell command in the project directory. Default timeout 120 seconds. Background processes end with the command.", S("command") "," I("timeout_sec"), "\"command\""), true},
+    {"model", FN("model", "Build the model of a script, measure it and save the files next to the script. formats: one or more of stl, blend, glb, obj, separated by commas.", S("path") "," S("formats"), "\"path\",\"formats\""), true},
+    {"look", FN("look", "Build the model of a script and see a picture of it. view: all (four views, the default), corner, front, back, left, right, top, bottom. A single view is larger. "
        "view can also be the camera angle, turn,up in degrees: 0,0 is the front, 30,20 from its right and above. "
        "reference puts a picture next to it to compare: attached for the last one from the user, or an image file of the project.",
-       S("path") "," S("view") "," S("reference"), "\"path\"") ","
-    FN("blender", "Run Python in the Blender window the user is watching, to inspect or try something. Print what you need. The next model or look rebuilds the scene from the script, so changes to keep go in the script.", S("code"), "\"code\"")
-    "]"},
+       S("path") "," S("view") "," S("reference"), "\"path\""), false},
+    {"blender", FN("blender", "Run Python in the Blender window the user is watching, to inspect or try something. Print what you need. The next model or look rebuilds the scene from the script, so changes to keep go in the script.", S("code"), "\"code\""), false},
 };
-const char *mode_name(agent_mode m) { return modes[m].name; }
-const char *mode_goal(agent_mode m) { return modes[m].goal; }
-const char *mode_tools(agent_mode m) { return modes[m].tools; }
-
-bool tool_exists(agent_mode m, const char *name) {
-    buf b = {0};
-    buf_printf(&b, "\"function\":{\"name\":\"%s\",", name);
-    bool found = strstr(modes[m].tools, b.p) != NULL;
-    buf_free(&b);
-    return found;
+bool tool_native(const char *name, const char **description, const char **json_text, bool *ask) {
+    static const char start[] = "\"description\":\"";
+    for (size_t i = 0; i < sizeof natives / sizeof *natives; i++) if (!strcmp(natives[i].name, name)) {
+        *json_text = natives[i].json;
+        *description = strstr(natives[i].json, start) + sizeof start - 1; /* up to the next quote: none has one inside */
+        *ask = natives[i].ask;
+        return true;
+    }
+    return false;
 }
-bool tool_needs_approval(const char *name) { return strcmp(name, "list") && strcmp(name, "read") && strcmp(name, "look") && strcmp(name, "blender") && strcmp(name, "ask"); }
+const char *tool_native_name(size_t i) { return i < sizeof natives / sizeof *natives ? natives[i].name : NULL; }
 
 static char *failed(bool *ok, const char *why) {
     buf b = {0};
@@ -331,15 +290,9 @@ const char *tool_path(void) {
 }
 
 /* The output of a program, for the model. timeout is in seconds. */
-static char *run_program(const char *root, char *const argv[], int timeout, atomic_bool *stop, bool *ok) {
-    size_t n = 0;
-    while (environ[n]) n++;
-    char **env = xcalloc(n + 2, sizeof *env);
-    buf path = {0}, out = {0}, res = {0};
-    buf_printf(&path, "PATH=%s", tool_path());
-    size_t k = 0;
-    for (size_t i = 0; i < n; i++) if (strncmp(environ[i], "PATH=", 5)) env[k++] = environ[i];
-    env[k] = path.p;
+char *tool_program(const char *root, char *const argv[], char *const env[], int timeout, atomic_bool *stop, bool *ok) {
+    buf out = {0}, res = {0};
+    *ok = false;
     const char *why;
     int status = tool_process(root, argv, env, timeout * 1000, stop, &out, &why);
     while (out.len && out.p[out.len - 1] == '\n') out.len--;
@@ -351,8 +304,6 @@ static char *run_program(const char *root, char *const argv[], int timeout, atom
     else *ok = true;
     if (!res.len) buf_puts(&res, "(no output)");
     free(text);
-    free(env);
-    buf_free(&path);
     buf_free(&out);
     return buf_take(&res);
 }
@@ -449,12 +400,29 @@ static char *run_script(const char *root, const char *path, const char *view, un
     return buf_take(&b);
 }
 
-char *tool_run(agent_mode m, const char *root, const char *name, const json *a, atomic_bool *stop, bool *ok, attachment *image, const attachment *given) {
+char *tool_run(harness *h, const char *root, const char *name, const json *a, atomic_bool *stop, bool *ok, attachment *image, const attachment *given) {
     char file[PATH_MAX], err[ERR_MAX] = "";
     const char *path = json_str(json_get(a, "path"));
     *ok = false;
     *image = (attachment){0};
-    if (!tool_exists(m, name)) return failed(ok, "unknown tool");
+    const harness_tool *known = harness_find(h, name);
+    if (!known) return failed(ok, "unknown tool");
+    if (known->kind != TOOL_NATIVE) {
+        buf said = {0}, seen = {0}, b = {0};
+        *ok = harness_run(h, known, root, a, stop, &said, &seen, err);
+        if (*err) buf_printf(&b, "error: %s%s", err, said.len ? "\n" : "");
+        if (seen.len) {
+            char why[ERR_MAX];
+            if (!attach_load("picture.png", seen.p, seen.len, true, image, why)) *image = (attachment){0};
+        }
+        char *text = clip(buf_str(&said), said.len);
+        buf_puts(&b, text);
+        if (!b.len) buf_puts(&b, image->data ? "Done." : "(no output)");
+        free(text);
+        buf_free(&said);
+        buf_free(&seen);
+        return buf_take(&b);
+    }
     if (!strcmp(name, "model") || !strcmp(name, "look")) {
         const char *view = json_str(json_get(a, "view")), *reference = json_str(json_get(a, "reference"));
         bool look = !strcmp(name, "look");
@@ -519,7 +487,17 @@ char *tool_run(agent_mode m, const char *root, const char *name, const json *a, 
         const char *cmd = json_str(json_get(a, "command"));
         if (!cmd || !*cmd) return failed(ok, "command is required");
         char *argv[] = {"/bin/bash", "-c", (char *)cmd, NULL};
-        return run_program(root, argv, arg_int(a, "timeout_sec", 120, 1, 600), stop, ok);
+        size_t n = 0, k = 0;
+        while (environ[n]) n++;
+        char **env = xcalloc(n + 2, sizeof *env);
+        buf p = {0};
+        buf_printf(&p, "PATH=%s", tool_path());
+        for (size_t i = 0; i < n; i++) if (strncmp(environ[i], "PATH=", 5)) env[k++] = environ[i];
+        env[k] = p.p;
+        char *said = tool_program(root, argv, env, arg_int(a, "timeout_sec", 120, 1, 600), stop, ok);
+        free(env);
+        buf_free(&p);
+        return said;
     }
     return failed(ok, "unknown tool");
 }

@@ -63,7 +63,7 @@ static bool find(places *p, char *err) {
         path += n + (path[n] == ':');
     }
     if (found && *p->uvx) return true;
-    snprintf(err, ERR_MAX, "3D Modeling needs the Blender MCP server: install uv, then run \"uvx mcp-for-blender install-addon\" in a terminal.");
+    snprintf(err, ERR_MAX, "The Blender harness needs its MCP server: install uv, then run \"uvx mcp-for-blender install-addon\" in a terminal.");
     return false;
 }
 bool blender_ready(char err[ERR_MAX]) { places p; return find(&p, err); }
@@ -171,7 +171,7 @@ static bool send_code(const char *code, atomic_bool *stop, buf *said, char *err)
     buf_puts(&args, "{\"code\":");
     buf_json(&args, code);
     buf_puts(&args, "}");
-    bool ok = mcp_call(live.server, "execute_blender_code", args.p, TIMEOUT_MS, stop, said, err);
+    bool ok = mcp_call(live.server, "execute_blender_code", args.p, TIMEOUT_MS, stop, said, NULL, err);
     buf_free(&args);
     if (!ok && !said->len) {
         if (!running()) snprintf(err, ERR_MAX, "Blender was closed: the next call opens it again");

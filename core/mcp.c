@@ -12,7 +12,7 @@
 
 #define LINE_MAX_BYTES (64u << 20)
 
-struct mcp { pid_t pid; int in, out, id; buf got; };
+struct mcp { pid_t pid; int in, out, id; buf got; bool lost; };
 
 static bool put(mcp *m, const buf *b, long long deadline, atomic_bool *stop) {
     for (size_t at = 0; at < b->len;) {
@@ -55,6 +55,7 @@ static json *ask(mcp *m, const char *method, const char *params, int timeout_ms,
     buf_printf(&b, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\",\"params\":%s}\n", id, method, params);
     bool sent = put(m, &b, deadline, stop);
     buf_free(&b);
+    m->lost = true;                            /* until it answers */
     if (!sent) { snprintf(err, ERR_MAX, "the MCP server does not answer"); return NULL; }
     for (char *s; (s = line(m, deadline, stop, err));) {
         json *j = json_parse(s);
@@ -67,6 +68,7 @@ static json *ask(mcp *m, const char *method, const char *params, int timeout_ms,
                 buf_free(&b);
             }
         } else if ((int)json_num(from, 0) == id) {
+            m->lost = false;
             const json *e = json_get(j, "error");
             if (!e) return j;
             const char *why = json_str(json_get(e, "message"));
@@ -102,7 +104,7 @@ mcp *mcp_open(const char *cwd, char *const argv[], char *const env[], const char
     json_free(hello);
     return m;
 }
-bool mcp_call(mcp *m, const char *tool, const char *args, int timeout_ms, atomic_bool *stop, buf *text, char err[ERR_MAX]) {
+bool mcp_call(mcp *m, const char *tool, const char *args, int timeout_ms, atomic_bool *stop, buf *text, buf *picture, char err[ERR_MAX]) {
     buf p = {0};
     buf_puts(&p, "{\"name\":");
     buf_json(&p, tool);
@@ -114,12 +116,33 @@ bool mcp_call(mcp *m, const char *tool, const char *args, int timeout_ms, atomic
     for (const json *c = json_first(json_get(r, "content")); c; c = c->next) {
         const char *s = json_str(json_get(c, "text"));
         if (s) buf_printf(text, "%s%s", text->len ? "\n" : "", s);
+        const char *type = json_str(json_get(c, "type")), *data = json_str(json_get(c, "data"));
+        if (picture && !picture->len && type && data && !strcmp(type, "image") && !buf_unbase64(picture, data)) buf_free(picture);
     }
-    bool ok = r && !json_num(json_get(r, "isError"), 0);
+    const json *bad = json_get(r, "isError");
+    bool ok = r && !(bad && bad->num);
     if (!ok) snprintf(err, ERR_MAX, "the tool failed");
     json_free(j);
     return ok;
 }
+bool mcp_tools(mcp *m, int timeout_ms, atomic_bool *stop, void (*each)(void *ctx, const json *tool), void *ctx, char err[ERR_MAX]) {
+    buf p = {0};
+    buf_puts(&p, "{}");
+    for (int page = 0; page < 50; page++) {
+        json *j = ask(m, "tools/list", p.p, timeout_ms, stop, err);
+        buf_free(&p);
+        if (!j) return false;
+        const json *r = json_get(j, "result");
+        for (const json *t = json_first(json_get(r, "tools")); t; t = t->next) each(ctx, t);
+        const char *next = json_str(json_get(r, "nextCursor"));
+        if (next && *next) { buf_puts(&p, "{\"cursor\":"); buf_json(&p, next); buf_puts(&p, "}"); }
+        json_free(j);
+        if (!p.len) return true;
+    }
+    buf_free(&p);
+    return true;
+}
+bool mcp_alive(const mcp *m) { return !m->lost; }
 void mcp_close(mcp *m) {
     if (!m) return;
     close(m->in);

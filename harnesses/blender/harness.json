@@ -1,0 +1,7 @@
+{
+  "name": "Blender",
+  "extends": "3d-modeling",
+  "icon": "cube.transparent",
+  "without": ["build"],
+  "tools": ["model", "look", "blender"]
+}

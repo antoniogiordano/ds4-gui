@@ -12,13 +12,15 @@ all: $(APP)
 
 build/%.o: core/%.c $(HEAD) | build
 	$(CC) $(CFLAGS) -c $< -o $@
-build/main.o: ui/main.m $(HEAD) | build
+build/main.o: ui/main.m ui/harnesses.m $(HEAD) | build
 	$(CC) $(OBJCFLAGS) -c $< -o $@
 # Assembled aside and swapped in, so an open copy of the app keeps running.
-$(APP): $(CORE) build/main.o ui/Info.plist build/ds4-server
+$(APP): $(CORE) build/main.o ui/Info.plist build/ds4-server $(wildcard harnesses/*/*)
 	rm -rf build/$(APP)
 	mkdir -p build/$(APP)/Contents/MacOS
 	cp ui/Info.plist build/$(APP)/Contents/Info.plist
+	mkdir -p build/$(APP)/Contents/Resources
+	cp -R harnesses build/$(APP)/Contents/Resources/
 	cp build/ds4-server build/$(APP)/Contents/MacOS/ds4-server
 	$(CC) $(MIN) $(CORE) build/main.o -framework Cocoa -framework QuartzCore $(CORELIBS) -o build/$(APP)/Contents/MacOS/ds4-gui
 	codesign --force --sign - build/$(APP)/Contents/MacOS/ds4-server
@@ -50,7 +52,7 @@ build/test-asan build/test-tsan: test/test.c $(wildcard core/*.c) $(HEAD) | buil
 # The real window with drops and pastes from private pasteboards.
 test-ui: build/test-ui
 	./build/test-ui build
-build/test-ui: test/ui_test.m ui/main.m $(CORE) | build
+build/test-ui: test/ui_test.m ui/main.m ui/harnesses.m $(CORE) | build
 	$(CC) $(OBJCFLAGS) test/ui_test.m $(CORE) -framework Cocoa -framework QuartzCore $(CORELIBS) -o $@
 
 clean:

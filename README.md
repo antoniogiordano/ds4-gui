@@ -11,7 +11,7 @@ ds4 on its own and it is never changed; this repository holds none of its source
 - `patch/`: three small changes to ds4-server: `inject` (we begin the reasoning), `GET /v1/status` (what it is doing) and
   clearer errors for tool calls it cannot read.
 - `test/`: tests with a fake ds4-server, no model needed.
-- `docs/modes.md`: how to change a session's instructions and tools, or add a new one.
+- `harnesses/`: what the agent is for: Files, Code, Python, 3D Modeling, Blender. `docs/harnesses.md` explains how to change them and make your own.
 
 ## Install
 
@@ -51,10 +51,12 @@ You need a Mac with Apple Silicon, macOS 14 or later, and Apple's command line t
 The first time, the app asks for the project folder the model will work in, and macOS may ask to let it read your folders.
 The app is signed only for the Mac that built it: on another Mac, build it there.
 
-3D Modeling also needs [Blender](https://www.blender.org) in Applications (tried with 5.2) and [uv](https://docs.astral.sh/uv/),
-then once:
+Two harnesses need more. The others work as they are:
 
-    uvx mcp-for-blender install-addon
+- **Python** and **3D Modeling** need [uv](https://docs.astral.sh/uv/). The first 3D model downloads two Python packages, about 6 MB.
+- **Blender** needs uv, [Blender](https://www.blender.org) in Applications (tried with 5.2), and once:
+
+      uvx mcp-for-blender install-addon
 
 To update: `git pull` in both folders, then `make` here. If `make` stops at `patch`, ds4 changed the lines we modify: go back to
 a ds4 that works (the last one tried is `f2593ef`) and open an issue.
@@ -99,37 +101,57 @@ The model works on one chat at a time, but you can open the others meanwhile. Th
 waiting for you, blue finished while you were elsewhere. Files: `~/Library/Application Support/ds4-gui/chats`, readable only
 by your user, with the pictures inside; nothing is sent anywhere.
 
-## Sessions
+## Harnesses
 
-On the empty screen choose what the session is for. Each one has its own instructions and tools; `list`, `read`, `write`,
-`edit` and `ask` are in all of them. Once the chat has started the choice is fixed: New Chat to change it.
+A harness turns the model into an agent for one job: instructions, tools and MCP servers. Choose it on the empty screen. Once the
+chat has started the choice is fixed: New Chat to change it.
 
-`ask` is a question for you, with options to pick, one or more, and always room for your own answer. "You Decide" leaves the
-choice to the model.
+A harness can **extend** another one: it gets all its instructions and tools, then adds or removes some. When the first one
+changes, those that extend it follow.
 
+Chat > Harnesses… (⇧⌘H) shows them as a tree. There you make a new one from any of them, write its instructions, switch tools
+on and off, and add shell commands and MCP servers as tools. The ones of the app can be customized, and restored later. No code
+and no rebuild: [docs/harnesses.md](docs/harnesses.md).
+
+The ones of the app, each made from the one above it:
+
+    Files                 look at files and change them
+    └─ Code               + shell
+       ├─ Python          + tests
+       └─ 3D Modeling     + solids from a script, no Blender needed
+          └─ Blender      + Blender: pictures, .blend files
+
+- **Files**: `list`, `read`, `write` and `edit`, only inside the project folder, and `ask`, a question for you with options to pick, one or
+  more, and always room for your own answer. "You Decide" leaves the choice to the model. It cannot run anything. Pictures and
+  files dropped in the chat are read by the app, so they work in every harness.
 - **Code**: adds `bash`.
-- **3D Modeling**: the model is described by a Python script for Blender (millimeters). If you do not say what it is for, it asks, because
-  that decides the files and how it is built: `.stl` to print (one closed solid, no colors), `.blend` to go on in Blender, `.glb` for
-  web, games and renders, `.obj` (with its `.mtl`) for other programs. No `bash`. Adds:
-  - `model`: builds the script, measures it, says what is wrong, saves the chosen formats next to it. A
-    `.blend`, `.glb` or `.obj` that you made or changed is never replaced;
+- **Python**: uses `uv`, and adds `test`, which runs pytest.
+- **3D Modeling**: the model is described by a Python script (millimeters). If you do not say what it is for, it asks, because that
+  decides the files and how it is built: `.stl` to print (one closed solid, no colors), `.glb` for web, games and renders, `.obj` (with its
+  `.mtl`) for other programs. Adds `build`: it runs the script, measures the solid, says what is wrong and saves the chosen formats
+  next to it. It works from the measures: it cannot see the result, so open the file to check the look.
+- **Blender**: the same scripts, built in Blender. Instead of `build` it has:
+  - `model`: like `build`, and saves `.blend` too;
   - `look`: a picture from any angle, shown in the chat and given to the model if it can see. With `reference` it puts the
     last picture you attached, or an image of the project, next to the model to compare them;
   - `blender`: Python in the open scene, to inspect or try things.
 
-3D Modeling opens a Blender window that you can watch, and drives it through its MCP server, `mcp-for-blender`. It uses a port of its own, so a Blender of yours can stay
+In both, a `.blend`, `.glb` or `.obj` that you made or changed is never replaced.
+
+Blender opens a window that you can watch, and the app drives it through its MCP server, `mcp-for-blender`. It uses a port of its own, so a Blender of yours can stay
 open. Every `model` and `look` rebuilds the scene from the script: changes made by hand in that window are lost.
 To work by hand, open the saved `.blend` in your own Blender.
 
-Both programs run in a macOS sandbox. Blender can read the project but no other file in your home, writes only to a temporary
+The scripts of `build`, Blender and its MCP server run in a macOS sandbox. Scripts and Blender can read the project but no other personal file in your home, write only to a temporary
 folder, and cannot use the network or start programs. The MCP server can only reach that Blender: its telemetry, downloads and
 paid cloud tools are cut off. `core/mcp.c` is a general MCP client; `core/blender.py` holds the ready-made functions (`box`,
-`lathe`, `tube`, `cut`, `join`, `color`...). To change these sessions or add one: [docs/modes.md](docs/modes.md).
+`lathe`, `tube`, `cut`, `join`, `color`...) for Blender, and `harnesses/3d-modeling/build.py` the same ones without it.
 
 ## Permissions
 
 `list` and `read` run by themselves and stay inside the project. `write` and `edit` change project files without asking
-(can be turned off in the settings), except those in `.git`. `model` follows the same setting; `look` and `blender` never ask. `bash` always asks. `bash` runs with the permissions of your
+(can be turned off in the settings), except those in `.git`. `model` follows the same setting; `build`, `look` and `blender` never ask. `bash` always asks, and so do
+the commands and MCP tools of a harness, unless it says otherwise. `bash` runs with the permissions of your
 user and can leave the project: read the command before allowing it.
 
 Settings (⌘,): reasoning off, low or high, and a text the model starts its reasoning with (or its reply, when off).
@@ -150,53 +172,34 @@ points to the downloaded model; the app never changes it.
 
     make -j4 -k test
 
-They use a fake ds4-server, so no model is needed. The 3D ones need Blender and its MCP server.
+They use a fake ds4-server, so no model is needed. The ones for 3D Modeling need uv, those for Blender also Blender and its MCP server.
 
 ## Proposals
 
 Nothing in this section exists yet. Ideas and pull requests are welcome.
 
-**Ready-made harnesses.** A harness is what turns a model into an agent for one job: instructions, tools and MCP servers. Today
-the two we have, Code and 3D Modeling, are written in C. The idea is a `harnesses/` folder in this repository, one folder each,
-that the app reads when it opens, so that adding one takes no C and no rebuild:
-
-    harnesses/python/
-      harness.json     name, icon, what it extends, tools, MCP servers
-      prompt.md        instructions, added to those of the one it extends
-
-```json
-{
-  "name": "Python",
-  "extends": "code",
-  "tools": [
-    { "name": "test", "description": "Run the tests of the project.", "command": "uv run --with pytest pytest -q", "approval": "ask" }
-  ],
-  "mcp": [
-    { "command": ["uvx", "some-mcp-server"], "tools": ["only", "these"] }
-  ]
-}
-```
-
-**Extending.** A harness starts from another one and adds to it: Python takes everything from Code, then its own instructions and
-tools. A project could add its own on top, in the same way.
+**More harnesses in this repository.** One folder each in `harnesses/`, ready to use. Ideas:
 
 | Harness | Extends | Would add |
 |---|---|---|
-| Python | Code | tests, linter and types as tools; `uv` for packages |
 | Next.js | Code | build and type check; a browser through MCP, to see the page and its errors |
 | Database | Code | PostgreSQL or MongoDB through MCP, read-only unless you allow more |
 | Data analysis | Python | tables and charts shown in the chat |
 | Printable parts | 3D Modeling | checks for overhangs and thin walls, screw and thread sizes |
-| Writing | the basic file tools | no commands, instructions on style |
+| Writing | Files | instructions on style |
 
-Rules we would like to keep:
+What we ask of a new one:
 
-- **Few tools.** Every tool is text the model reads in each chat, and a local model gets slower and picks worse with many. So an
-  MCP server never brings all its tools: the harness lists the ones it needs.
-- **Permission first.** A harness can start programs. One that comes with a project must show what it would run and wait for a yes,
-  and its commands ask each time unless you decide otherwise.
-- **Proof that it helps.** Each one comes with a few tasks that a program can check without an AI, such as tests that must
-  pass, to compare it with the one it extends.
+- **Few tools.** The model reads every tool in each chat, and a local model gets slower and picks worse with many.
+- **Safe by default.** Commands and MCP tools ask before running. `"approval": "never"` only for what cannot send anything or change
+  your files, such as `build`, which locks the script in a sandbox.
+- **Proof that it helps.** A few tasks that a program can check without an AI, such as tests that must pass, to compare it with
+  the one it extends.
+
+**Harnesses of a project.** A folder in the project itself, shared with those who work on it. Since a harness can start
+programs, the app would first show what it runs and wait for a yes.
+
+**A sandbox for MCP servers.** Today only the one of Blender is locked in.
 
 ## License
 

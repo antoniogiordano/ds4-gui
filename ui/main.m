@@ -36,6 +36,9 @@ static NSTextField *oneLine(NSString *s, NSFont *font, NSColor *color) {
     l.lineBreakMode = NSLineBreakByTruncatingTail;
     return l;
 }
+static NSImage *symbol(NSString *name, NSString *about) {
+    return [NSImage imageWithSystemSymbolName:name accessibilityDescription:about] ?: [NSImage imageWithSystemSymbolName:@"terminal" accessibilityDescription:about];
+}
 static NSStackView *column(CGFloat gap) {
     NSStackView *s = [NSStackView new];
     s.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -353,7 +356,8 @@ static void fill(CodeView *v, NSString *s) { v.hidden = !s.length; v.code = s ?:
         for (NSArray *f in e.files) if (f[1] != NSNull.null) [_pictures addArrangedSubview:fileView(@"Model", f[1], 420)];
     _pictures.hidden = !_pictures.arrangedSubviews.count;
     self.waiting = waiting;
-    _question.stringValue = [e.name isEqualToString:@"bash"] ? @"Run this command? It gets the permissions of your user." : [e.name isEqualToString:@"model"] ? @"Build this model and save its files?" : @"Change this file?";
+    _question.stringValue = [e.name isEqualToString:@"bash"] ? @"Run this command? It gets the permissions of your user." : [e.name isEqualToString:@"model"] ? @"Build this model and save its files?"
+        : [@[@"write", @"edit"] containsObject:e.name] ? @"Change this file?" : [NSString stringWithFormat:@"Use %@? It gets the permissions of your user.", e.name];
     if (waiting) { _body.hidden = NO; _toggle.state = NSControlStateValueOn; } // never ask about hidden content
     else if (!_chosen) {
         BOOL open = e.status == TOOL_DRAFTING || e.status == TOOL_FAILED;
@@ -642,10 +646,12 @@ static BOOL hasFiles(NSPasteboard *pb) {
 
 // A line of the list on the left: a folder, or a chat in it.
 @interface SideItem : NSObject
-@property NSString *file, *folder, *title; @property agent_mode mode; @property NSDate *when; // file nil: a folder
+@property NSString *file, *folder, *title, *harness; @property NSDate *when; // file nil: a folder
 @end
 @implementation SideItem
 @end
+
+#include "harnesses.m"
 
 @interface App : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextViewDelegate, NSToolbarDelegate, NSMenuDelegate, NSMenuItemValidation, NSTableViewDataSource, NSTableViewDelegate, FileTarget>
 - (void)handle:(Event *)e from:(Chat *)c;
@@ -678,7 +684,7 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
 @implementation App {
     NSWindow *_window; DropView *_root; NSScrollView *_scroll; NSStackView *_fileRow; Composer *_input; NSTextField *_hint;
     NSSplitViewController *_split; NSTableView *_side; NSArray<SideItem *> *_list; NSMutableSet<NSString *> *_news; BOOL _listing; NSString *_chatsDir;
-    NSTextField *_empty, *_error, *_folder; NSSegmentedControl *_mode; NSStackView *_start; NSButton *_send, *_attach; NSLayoutConstraint *_inputHeight;
+    NSTextField *_empty, *_error, *_folder; NSPopUpButton *_harness; Harnesses *_harnesses; NSDictionary<NSString *, NSArray<NSString *> *> *_known; NSStackView *_start; NSButton *_send, *_attach; NSLayoutConstraint *_inputHeight;
     NSPopover *_settings; NSSegmentedControl *_level; NSButton *_autoEdit; NSTextView *_opening; NSTextField *_openingTitle, *_openingNote;
     NSMutableArray<Pending *> *_files;
     Chat *_chat, *_working; BOOL _stick; int _port, _context; NSDate *_since; // the chat on screen; the one using the model, maybe the same
@@ -694,6 +700,8 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     _context = envInt("DS4_CTX", 32768);
     [NSUserDefaults.standardUserDefaults registerDefaults:@{@"think": @(THINK_HIGH), @"opening": @"", @"autoEdit": @YES}];
     _chatsDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ds4-gui/chats"];
+    harness_dirs([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"harnesses"].fileSystemRepresentation,
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ds4-gui/harnesses"].fileSystemRepresentation);
     _files = [NSMutableArray new];
     _stick = YES;
     _bg = dispatch_queue_create("server", DISPATCH_QUEUE_SERIAL);
@@ -876,7 +884,7 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     c.app = self;
     if (!(c.agent = agent_new(path.fileSystemRepresentation, _port, onEvent, (__bridge void *)c, err))) { [self fail:str(err)]; return NO; }
     if (_chatsDir) agent_save_in(c.agent, _chatsDir.fileSystemRepresentation);
-    agent_set_mode(c.agent, [self chosenMode], err);
+    agent_set_harness(c.agent, [self chosenHarness].UTF8String, err);
     [self show:c];
     return YES;
 }
@@ -905,7 +913,7 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     _window.title = folder.lastPathComponent;
     _folder.stringValue = folder;
     _window.representedURL = [NSURL fileURLWithPath:folder];
-    _mode.selectedSegment = agent_get_mode(c.agent);
+    [self selectHarness];
     _start.hidden = c.file != nil || c.rows.count;
     _stick = YES;
     [self fail:@""];
@@ -964,7 +972,7 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
         chat.folder = folder.folder = str(all[i].folder);
         chat.file = str(all[i].file);
         chat.title = str(all[i].title);
-        chat.mode = all[i].mode;
+        chat.harness = str(all[i].harness);
         chat.when = [NSDate dateWithTimeIntervalSince1970:all[i].when];
         if (!i || strcmp(all[i].folder, all[i - 1].folder)) [list addObject:folder];
         [list addObject:chat];
@@ -992,7 +1000,7 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     (void)t; (void)c;
     SideItem *i = _list[(NSUInteger)r];
     NSTableCellView *cell = [NSTableCellView new];
-    NSImage *im = [NSImage imageWithSystemSymbolName:!i.file ? @"folder" : i.mode == MODE_3D ? @"cube" : @"chevron.left.forwardslash.chevron.right" accessibilityDescription:i.file ? str(mode_name(i.mode)) : @"Folder"];
+    NSImage *im = !i.file ? symbol(@"folder", @"Folder") : symbol(_known[i.harness][1] ?: @"questionmark", _known[i.harness][0] ?: i.harness);
     NSImageView *icon = [NSImageView imageViewWithImage:im];
     icon.contentTintColor = NSColor.secondaryLabelColor;
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:i.file ? 10 : 11 weight:NSFontWeightRegular];
@@ -1150,16 +1158,72 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
         agent_set_options(c.agent, &(agent_options){.think = [self level], .opening = [self opening].UTF8String, .can_inject = _model.inject, .vision = _model.vision,
         .context = _model.context, .auto_edit = [NSUserDefaults.standardUserDefaults boolForKey:@"autoEdit"]});
 }
-- (agent_mode)mode { return _chat ? agent_get_mode(_chat.agent) : [self chosenMode]; }
-- (agent_mode)chosenMode { return (agent_mode)MAX(0, MIN(MODE_COUNT - 1, [NSUserDefaults.standardUserDefaults integerForKey:@"mode"])); }
-// Only before the first message: the conversation belongs to its session.
-- (void)modeChanged:(id)sender {
+- (NSString *)chosenHarness {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *id_ = [d stringForKey:@"harness"] ?: [d integerForKey:@"mode"] == 1 ? @"blender" : @"code"; // "mode": before harnesses
+    return _known[id_] ? id_ : @"code";
+}
+- (void)readHarnesses {
+    harness_entry *all;
+    size_t n = harness_list(&all);
+    NSMutableDictionary *known = [NSMutableDictionary new];
+    [_harness removeAllItems];
+    _harness.autoenablesItems = NO;
+    for (size_t i = 0; i < n; i++) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:str(all[i].name) action:nil keyEquivalent:@""];
+        item.representedObject = str(all[i].id);
+        item.indentationLevel = all[i].depth;
+        item.image = symbol(all[i].problem ? @"exclamationmark.triangle" : str(all[i].icon), @"");
+        item.toolTip = strOrNil(all[i].problem);
+        item.enabled = !all[i].problem;
+        [_harness.menu addItem:item];
+        known[str(all[i].id)] = @[str(all[i].name), str(all[i].icon)];
+    }
+    harness_list_free(all, n);
+    [_harness.menu addItem:NSMenuItem.separatorItem];
+    [_harness addItemWithTitle:@"Edit Harnesses…"];
+    _known = known;
+    [self selectHarness];
+}
+- (void)selectHarness {
+    NSString *id_ = _chat ? str(agent_harness(_chat.agent)->id) : [self chosenHarness];
+    for (NSMenuItem *i in _harness.itemArray) if ([i.representedObject isEqual:id_]) [_harness selectItem:i];
+}
+// Only before the first message: the conversation belongs to its harness.
+- (void)harnessChanged:(id)sender {
     (void)sender;
+    NSString *id_ = _harness.selectedItem.representedObject;
+    if (!id_) { [self selectHarness]; [self editHarnesses:nil]; return; }
+    [NSUserDefaults.standardUserDefaults setObject:id_ forKey:@"harness"];
+    [self takeHarness:id_];
+}
+- (void)takeHarness:(NSString *)id_ {
     char err[ERR_MAX] = "";
-    if (_chat && !agent_set_mode(_chat.agent, (agent_mode)_mode.selectedSegment, err)) { _mode.selectedSegment = [self mode]; [self fail:str(err)]; return; }
-    [NSUserDefaults.standardUserDefaults setInteger:_mode.selectedSegment forKey:@"mode"];
-    [self fail:[self mode] == MODE_3D && !blender_ready(err) ? str(err) : @""];
+    if (_chat && !agent_set_harness(_chat.agent, id_.UTF8String, err)) { [self selectHarness]; [self fail:str(err)]; return; }
+    [self checkHarness];
     [self refresh];
+}
+- (void)checkHarness {
+    char err[ERR_MAX] = "";
+    const harness *h = _chat ? agent_harness(_chat.agent) : NULL;
+    BOOL blender = h && (harness_find(h, "model") || harness_find(h, "look") || harness_find(h, "blender"));
+    [self fail:h && h->problem ? str(h->problem) : blender && !blender_ready(err) ? str(err) : @""];
+}
+- (void)editHarnesses:(id)sender {
+    (void)sender;
+    if (!_harnesses) {
+        _harnesses = [Harnesses new];
+        __weak App *me = self;
+        _harnesses.changed = ^{ [me harnessesChanged]; };
+    }
+    _harnesses.folder = _chat ? str(agent_root(_chat.agent)) : nil;
+    [_harnesses show];
+}
+- (void)harnessesChanged {
+    [self readHarnesses];
+    if (_chat && !_chat.file && !_chat.rows.count) [self takeHarness:_known[str(agent_harness(_chat.agent)->id)] ? str(agent_harness(_chat.agent)->id) : [self chosenHarness]];
+    [self selectHarness];
+    [self showList];
 }
 - (void)autoEditChanged:(id)sender {
     (void)sender;
@@ -1411,9 +1475,9 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
         _opening.editable = can;
         _opening.textColor = can ? NSColor.labelColor : NSColor.disabledControlTextColor;
     }
-    _empty.stringValue = [self mode] == MODE_3D ? @"What shall we model?\nDescribe the object and its size, or drop a photo or a sketch here."
-        : @"What shall we do?\nAsk for a change to the project, or drop images and files here.";
-    if (_model.online && !_problem) state = [NSString stringWithFormat:@"%@  ·  %@", str(mode_name([self mode])), state];
+    const harness *h = _chat ? agent_harness(_chat.agent) : NULL;
+    _empty.stringValue = h ? str(h->welcome) : @"";
+    if (h && _model.online && !_problem) state = [NSString stringWithFormat:@"%@  ·  %@", str(h->name), state];
     if (![_window.subtitle isEqualToString:state]) _window.subtitle = state;
 
     BOOL text = [_input.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
@@ -1484,16 +1548,16 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     _scroll.documentView = doc;
     _empty = label(@"", [NSFont systemFontOfSize:15], NSColor.secondaryLabelColor);
     _empty.alignment = NSTextAlignmentCenter;
-    NSMutableArray *names = [NSMutableArray new];
-    for (int i = 0; i < MODE_COUNT; i++) [names addObject:str(mode_name((agent_mode)i))];
-    _mode = [NSSegmentedControl segmentedControlWithLabels:names trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(modeChanged:)];
-    _mode.selectedSegment = [self mode];
-    _mode.controlSize = NSControlSizeLarge;
-    _mode.accessibilityLabel = @"Session";
+    _harness = [NSPopUpButton new];
+    _harness.target = self;
+    _harness.action = @selector(harnessChanged:);
+    _harness.controlSize = NSControlSizeLarge;
+    _harness.accessibilityLabel = @"Harness";
+    [self readHarnesses];
     _start = column(16);
     _start.alignment = NSLayoutAttributeCenterX;
     _start.translatesAutoresizingMaskIntoConstraints = NO;
-    [_start addArrangedSubview:_mode];
+    [_start addArrangedSubview:_harness];
     [_start addArrangedSubview:_empty];
 
     // Message box
@@ -1613,6 +1677,8 @@ static int envInt(const char *name, int def) { const char *s = getenv(name); int
     [chat addItemWithTitle:@"New Chat" action:@selector(newChat:) keyEquivalent:@"n"];
     [chat addItemWithTitle:@"Attach Files…" action:@selector(chooseFiles:) keyEquivalent:@"A"];
     [chat addItemWithTitle:@"Stop" action:@selector(stopAgent:) keyEquivalent:@"."];
+    [chat addItem:NSMenuItem.separatorItem];
+    [chat addItemWithTitle:@"Harnesses…" action:@selector(editHarnesses:) keyEquivalent:@"H"];
     [edit addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
     [edit addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
     [edit addItem:NSMenuItem.separatorItem];

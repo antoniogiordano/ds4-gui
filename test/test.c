@@ -95,7 +95,7 @@ static void *serve(void *arg) {
 }
 
 static bool tool_ok(const char *name, const char *args, const char *expect);
-static struct { pthread_mutex_t lock; int waiting, running, tokens, options, items; bool idle; item_kind kind; char last[600], text[600], think[600], output[600]; } ui = {.lock = PTHREAD_MUTEX_INITIALIZER};
+static struct { pthread_mutex_t lock; int waiting, running, tokens, options, items; bool idle; item_kind kind; char last[600], text[600], think[600], output[600], detail[600]; } ui = {.lock = PTHREAD_MUTEX_INITIALIZER};
 static void on_ui(void *ctx, const agent_event *e) {
     (void)ctx;
     pthread_mutex_lock(&ui.lock);
@@ -105,6 +105,7 @@ static void on_ui(void *ctx, const agent_event *e) {
     if (e->type == EV_ITEM) {
         ui.kind = e->kind;
         ui.items++;
+        if (e->kind == ITEM_TOOL) snprintf(ui.detail, sizeof ui.detail, "%s", e->detail ? e->detail : "");
         if (e->kind == ITEM_TOOL) ui.options = (int)e->option_count * (e->multiple ? -1 : 1);
         if (e->kind == ITEM_NOTE || e->kind == ITEM_ERROR) snprintf(ui.last, sizeof ui.last, "%s", e->text);
         if (e->kind == ITEM_TOOL) {
@@ -430,7 +431,8 @@ static void files(void) {
     agent_free(a);
 }
 
-static agent_mode mode;
+static harness *mode;                          /* the tools the next calls can use */
+static void use(const char *id) { harness_free(mode); mode = harness_load(id); }
 static char *tool(const char *name, const char *args, bool *ok) {
     json *j = json_parse(args);
     CHECK(j);
@@ -505,25 +507,238 @@ static void script(const char *name, const char *text) {
     FILE *f = fopen(p, "w");
     CHECK(f && fputs(text, f) >= 0 && !fclose(f));
 }
+static bool there(const char *text) {          /* in the names of the tools, in order */
+    buf b = {0};
+    for (size_t i = 0; i < mode->tool_count; i++) buf_printf(&b, "%s%s", i ? " " : "", mode->tools[i].name);
+    bool same = !strcmp(buf_str(&b), text);
+    if (!same) fprintf(stderr, "tools: %s\n", buf_str(&b));
+    buf_free(&b);
+    return same;
+}
+static void by_hand(const char *id, const char *text) {
+    char cmd[1200], p[1200];
+    snprintf(cmd, sizeof cmd, "mkdir -p %s/own/harnesses/%s", dir, id);
+    CHECK(!system(cmd));
+    snprintf(p, sizeof p, "%s/own/harnesses/%s/harness.json", dir, id);
+    FILE *f = fopen(p, "w");
+    CHECK(f && fputs(text, f) >= 0 && !fclose(f));
+}
+static bool wrong(const char *id, const char *why) {
+    use(id);
+    if (mode->problem && strstr(mode->problem, why)) return true;
+    fprintf(stderr, "%s: %s\n", id, mode->problem ? mode->problem : "no problem");
+    return false;
+}
+/* An MCP server in a few lines of shell: echo, a failure, a picture, and one that quits. */
+static const char server_sh[] =
+    "#!/bin/bash\necho start >> starts\nwhile read -r l; do\n  id=$(sed -E 's/.*\"id\":([0-9]+).*/\\1/' <<< \"$l\")\n  a='{\"jsonrpc\":\"2.0\",\"id\":'$id',\"result\":'\n  case \"$l\" in\n"
+    "  *'\"initialize\"'*) echo \"$a{}}\";;\n"
+    "  *'\"cursor\"'*) echo \"$a{\\\"tools\\\":[{\\\"name\\\":\\\"shot\\\"},{\\\"name\\\":\\\"quit\\\"},{\\\"name\\\":\\\"unwanted\\\"}]}}\";;\n"
+    "  *'\"tools/list\"'*) echo \"$a{\\\"nextCursor\\\":\\\"2\\\",\\\"tools\\\":[{\\\"name\\\":\\\"echo\\\",\\\"description\\\":\\\"\\\\nSays it\\\\nagain\\\",\\\"inputSchema\\\":{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"n\\\":{\\\"type\\\":\\\"integer\\\",\\\"minimum\\\":1.5}}}}]}}\";;\n"
+    "  *'\"name\":\"echo\"'*fail*) echo \"$a{\\\"isError\\\":true,\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"no luck\\\"}]}}\";;\n"
+    "  *'\"name\":\"echo\"'*) echo \"$a{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"heard\\\"}]}}\"; echo \"$l\" >> heard;;\n"
+    "  *'\"name\":\"shot\"'*) echo \"$a{\\\"content\\\":[{\\\"type\\\":\\\"image\\\",\\\"data\\\":\\\"$(cat dot)\\\"}]}}\";;\n"
+    "  *'\"name\":\"quit\"'*) exit;;\n  esac\ndone\n";
+static void harnesses(void) {
+    /* The ones of the app, and one that extends another. */
+    harness_entry *e;
+    size_t n = harness_list(&e);
+    CHECK(n == 5 && !strcmp(e[0].id, "files") && !strcmp(e[1].id, "code") && !strcmp(e[2].id, "3d-modeling") && !strcmp(e[3].id, "blender") && !strcmp(e[4].id, "python"));
+    CHECK(!e[0].depth && e[1].depth == 1 && e[2].depth == 2 && e[3].depth == 3 && e[4].depth == 2);
+    for (size_t i = 0; i < n; i++) CHECK(!e[i].problem && e[i].shipped);
+    harness_list_free(e, n);
+    use("files");
+    CHECK(there("ask list read write edit") && !*mode->inherited);
+    use("3d-modeling");
+    CHECK(there("ask list read write edit bash build") && !harness_find(mode, "build")->ask);
+    use("blender");
+    CHECK(there("ask list read write edit bash model look blender") && strstr(mode->inherited, "3D modeling") && !strstr(mode->inherited, "bpy"));
+    use("python");
+    CHECK(!mode->problem && there("ask list read write edit bash test") && !strcmp(mode->icon, "chevron.left.forwardslash.chevron.right"));
+    CHECK(!strncmp(mode->prompt, mode->inherited, strlen(mode->inherited)) && strstr(mode->inherited, "You write code") && strstr(mode->prompt, "\n\nThe project is in Python") && !strstr(mode->inherited, "Python"));
+    CHECK(!strcmp(harness_find(mode, "bash")->from, "Code") && !strcmp(harness_find(mode, "test")->from, "Python") && harness_find(mode, "test")->ask && !harness_find(mode, "read")->ask);
+
+    /* Made in the app: parameters are data, never shell code. */
+    harness_file *f = harness_new("python", "My Tests!", false, err);
+    CHECK(f && !strcmp(f->id, "my-tests") && !strcmp(f->extends, "python"));
+    char *ps[] = {"what", "What to \"say\""};
+    harness_put_command(f, NULL, &(harness_command){.name = "say", .description = "Says it", .command = "printf '%s|' \"$what\" \"$PWD\" \"${HARNESS##*/}\"", .params = ps, .param_count = 2});
+    harness_switch_tool(f, "bash", false);
+    harness_switch_tool(f, "test", false);
+    harness_switch_tool(f, "look", true);
+    harness_set(&f->prompt, "Say \"hi\".\n");
+    CHECK(harness_save(f, err) && f->mine);
+    harness_file_free(f);
+    use("my-tests");
+    CHECK(!mode->problem && there("ask list read write edit look say") && !strcmp(mode->name, "My Tests!") && strstr(mode->prompt, "Python") && strstr(mode->prompt, "\n\nSay \"hi\"."));
+    char want[1200];
+    snprintf(want, sizeof want, "$(touch no) `x` \"; é|%s|my-tests|", dir);
+    CHECK(tool_ok("say", "{\"what\":\"$(touch no) `x` \\\"; \\u00e9\"}", want) && !exists("no") && tool_ok("say", "{}", "|"));
+    CHECK(!tool_ok("say", "{\"PATH\":\"/x\"}", "no parameter") && !tool_ok("bash", "{\"command\":\"echo\"}", "unknown tool"));
+    f = harness_read("my-tests", err);
+    CHECK(f && !strcmp(f->commands[0].params[1], "What to \"say\"") && !f->commands[0].ask && f->without_count == 2);
+    harness_switch_tool(f, "bash", true);      /* inherited: enough not to remove it */
+    CHECK(f->without_count == 1 && f->tool_count == 1);
+    harness_put_command(f, f->commands[0].name, &(harness_command){.name = "talk", .description = "", .command = "echo ok", .ask = true});
+    CHECK(f->command_count == 1 && !strcmp(f->commands[0].name, "talk"));
+    harness_set(&f->extends, "my-tests-2");
+    CHECK(!harness_save(f, err) && strstr(err, "does not exist"));
+    harness_file_free(f);
+    f = harness_new("my-tests", "My tests", false, err);
+    CHECK(f && !strcmp(f->id, "my-tests-2") && harness_save(f, err));
+    harness_file_free(f);
+    f = harness_read("my-tests", err);         /* a circle is refused, and what is on disk stays */
+    harness_set(&f->extends, "my-tests-2");
+    CHECK(!harness_save(f, err) && strstr(err, "which extends it"));
+    harness_file_free(f);
+    n = harness_list(&e);
+    CHECK(n == 7 && e[5].depth == 3 && !strcmp(e[5].id, "my-tests") && e[6].depth == 4 && e[6].mine && !e[6].shipped);
+    harness_list_free(e, n);
+
+    /* The user's own Code takes the place of the app's, also for Python. */
+    f = harness_new("code", "", true, err);
+    CHECK(f && !strcmp(f->id, "code") && !strcmp(f->name, "Code"));
+    harness_set(&f->prompt, "Tabs only.");
+    harness_switch_tool(f, "bash", false);
+    CHECK(harness_save(f, err));
+    harness_file_free(f);
+    use("python");
+    CHECK(!mode->problem && there("ask list read write edit test") && strstr(mode->inherited, "what you change.\n\nTabs only.") && strstr(mode->prompt, "Tabs only.\n\nThe project"));
+    n = harness_list(&e);
+    CHECK(n == 7 && e[1].mine && e[1].shipped && e[1].depth == 1 && e[2].depth == 2);
+    harness_list_free(e, n);
+    CHECK(shell("ls -l own/harnesses/code/harness.json | grep -q '^-rw-------' && rm -r own/harnesses/code"));
+
+    /* Written by hand, and wrong. */
+    CHECK(wrong("nowhere", "does not exist") && wrong("../code", "does not exist"));
+    by_hand("bad", "{"); CHECK(wrong("bad", "not valid JSON"));
+    by_hand("bad", "{\"tools\":[]}"); CHECK(wrong("bad", "no name"));
+    by_hand("bad", "{\"name\":\"B\",\"tools\":[\"fly\"]}"); CHECK(wrong("bad", "no built-in tool called \"fly\""));
+    by_hand("bad", "{\"name\":\"B\",\"commands\":[{\"name\":\"read\",\"command\":\"x\"}]}"); CHECK(wrong("bad", "already a built-in"));
+    by_hand("bad", "{\"name\":\"B\",\"commands\":[{\"name\":\"a b\",\"command\":\"x\"}]}"); CHECK(wrong("bad", "name of a tool"));
+    by_hand("bad", "{\"name\":\"B\",\"commands\":[{\"name\":\"a\",\"command\":\"x\",\"parameters\":{\"PATH\":\"\"}}]}"); CHECK(wrong("bad", "cannot be a parameter"));
+    by_hand("bad", "{\"name\":\"B\",\"mcp\":[{\"command\":\"x\"}]}"); CHECK(wrong("bad", "at least one tool"));
+    by_hand("bad", "{\"name\":\"B\",\"extends\":\"worse\"}"); by_hand("worse", "{\"name\":\"W\",\"extends\":\"bad\"}"); CHECK(wrong("bad", "which extends it"));
+    n = harness_list(&e);
+    CHECK(n == 9 && e[7].problem && e[8].problem);
+    harness_list_free(e, n);
+    agent *a = begin((reply[]){{.text = "x"}}, 1);
+    CHECK(agent_set_harness(a, "bad", err) && !agent_send(a, "hi", NULL, 0, err) && strstr(err, "cannot be used"));
+    agent_free(a);
+    CHECK(shell("rm -r own/harnesses/bad own/harnesses/worse"));
+
+    /* An MCP server: only the chosen tools, asked for first, started again when it quits. */
+    script("server.sh", server_sh);
+    CHECK(shell("printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' > dot"));
+    f = harness_new("code", "Served", false, err);
+    char *tools_[] = {"echo", "shot", "quit", "ghost"};
+    harness_put_server(f, NULL, &(harness_server){.command = "bash server.sh", .tools = tools_, .tool_count = 4, .ask = true});
+    harness_put_server(f, NULL, &(harness_server){.command = "echo broken", .tools = (char *[]){"lost"}, .tool_count = 1});
+    CHECK(harness_save(f, err));
+    harness_file_free(f);
+    a = begin((reply[]){{.tool = "echo", .args = "{\"n\":2}"}, {.text = "end"}}, 2);
+    CHECK(agent_set_harness(a, "served", err));
+    ui.idle = false;
+    CHECK(agent_send(a, "go", NULL, 0, err));
+    UNTIL(ui.waiting);
+    CHECK(!exists("heard") && strstr(fake.requests[0], "\"minimum\":1.5") && strstr(fake.requests[0], "\"name\":\"shot\"") && !strstr(fake.requests[0], "unwanted") && !strstr(fake.requests[0], "ghost") && !strstr(fake.requests[0], "lost"));
+    CHECK(strstr(ui.detail, "MCP server: bash server.sh\nn = 2"));
+    agent_answer(a, ui.waiting, true);
+    UNTIL(ui.idle);
+    CHECK(strstr(fake.requests[1], "\"content\":\"heard\"") && shell("grep -q '\"arguments\":{\"n\":2}' heard"));
+    agent_free(a);
+    use("served");
+    buf notes = {0};
+    harness_connect(mode, dir, NULL, &notes);
+    CHECK(strstr(notes.p, "no tool called \"ghost\"") && strstr(notes.p, "\"echo broken\" did not start") && !strstr(notes.p, "unwanted"));
+    buf_free(&notes);
+    CHECK(!tool_ok("echo", "{\"n\":\"fail\"}", "error: the tool failed\nno luck"));
+    json *j = json_parse("{}");
+    attachment image;
+    bool ok;
+    char *s = tool_run(mode, dir, "shot", j, NULL, &ok, &image, NULL);
+    CHECK(ok && image.data && image.kind == ATTACH_IMAGE);
+    attach_free(&image);
+    free(s);
+    json_free(j);
+    CHECK(shell(": > starts") && !tool_ok("quit", "{}", "closed the connection") && tool_ok("echo", "{}", "heard") && tool_ok("echo", "{}", "heard") && shell("[ $(wc -l < starts) -eq 1 ]"));
+    buf lines = {0};
+    CHECK(harness_ask_server("bash server.sh", dir, NULL, &lines, err) && !strcmp(lines.p, "echo\tSays it\nshot\t\nquit\t\nunwanted\t\n"));
+    buf_free(&lines);
+    CHECK(!harness_ask_server("false", dir, NULL, &lines, err));
+
+    /* A chat remembers its harness; without it, it can be read but not go on. */
+    char *file, was[1200];
+    snprintf(was, sizeof was, "%s/own/chats", dir);
+    int fd = chat_create(was, dir, "t", "served", &file, err);
+    CHECK(fd >= 0 && !close(fd) && shell("rm -r own/harnesses/served"));
+    a = agent_open(file, fake.port, on_ui, NULL, err);
+    CHECK(a && !strcmp(agent_harness(a)->id, "served") && !agent_send(a, "hi", NULL, 0, err) && strstr(err, "\"served\" does not exist"));
+    agent_free(a);
+    CHECK(shell("sed -i '' 's/\"harness\":\"served\"/\"mode\":\"3D Modeling\"/' own/chats/*") && (a = agent_open(file, fake.port, on_ui, NULL, err)) && !strcmp(agent_harness(a)->id, "blender"));
+    agent_free(a);
+    free(file);
+    CHECK(shell("rm -r own"));
+    use("code");
+}
 static void *stop_soon(void *p) { sleep(1); atomic_store((atomic_bool *)p, true); return NULL; }
+/* 3D without Blender: the same scripts give the same solids. */
+static void solids(void) {
+    if (!shell("command -v uv > /dev/null")) { printf("   (not tried: uv is not installed)\n"); return; }
+    use("3d-modeling");
+    script("cup.py", "b = cut(cylinder(20, 30), cylinder(18, 30, at=(0,0,2)))\nprint('hello')\n");
+    CHECK(tool_ok("build", "{\"path\":\"cup.py\",\"formats\":\"stl\"}", "Size 40.0 x 40.0 x 30.0 mm") && exists("cup.stl"));
+    CHECK(tool_ok("build", "{\"path\":\"cup.py\",\"formats\":\"stl\"}", "Closed solid, standing on the bed.\nThe script printed:\nhello"));
+    script("bad.py", "box(1,2,3)\nboxx(1)\n");
+    CHECK(!tool_ok("build", "{\"path\":\"bad.py\",\"formats\":\"stl\"}", "line 2: boxx(1)") && !exists("bad.stl"));
+    script("bad.py", "import bpy\n");
+    CHECK(!tool_ok("build", "{\"path\":\"bad.py\",\"formats\":\"stl\"}", "There is no Blender here"));
+    script("bad.py", "a = box(1,2,3)\nb = box(1,1,1)\ncut(a, b)\nmove(b, 1)\n");
+    CHECK(!tool_ok("build", "{\"path\":\"bad.py\",\"formats\":\"stl\"}", "already used up"));
+    CHECK(!tool_ok("build", "{\"path\":\"../cup.py\",\"formats\":\"stl\"}", "outside the project") && !tool_ok("build", "{\"path\":\"cup.stl\",\"formats\":\"stl\"}", ".py script"));
+    CHECK(!tool_ok("build", "{\"path\":\"cup.py\",\"formats\":\"blend\"}", "Blender harness") && !tool_ok("build", "{\"path\":\"cup.py\"}", "use ask first"));
+    script("two.py", "box(10,10,10)\nbox(5,5,5,at=(20,0,-1))\n");
+    CHECK(tool_ok("build", "{\"path\":\"two.py\",\"formats\":\"stl\"}", "there are 2 objects") && tool_ok("build", "{\"path\":\"two.py\",\"formats\":\"stl\"}", "below the bed"));
+    script("more.py", "cup = lathe([(0,0),(30,0),(35,60),(33,60),(28,3),(0,3)])\njoin(cup, tube([(31.5,0,50),(50,0,48),(50,0,20),(30,0,15)], 6), move(rotate(round_edges(box(4,4,20), 1), y=90), 30, 0, 5))\n");
+    CHECK(tool_ok("build", "{\"path\":\"more.py\",\"formats\":\"stl\"}", "Closed solid, standing on the bed."));
+    /* A script cannot touch anything, nor hand over a file of the user through a link. */
+    script("evil.py", "import os, socket, subprocess\n"
+        "def t(f):\n try: f(); print('ALLOWED')\n except Exception as e: print('blocked')\n"
+        "t(lambda: open(os.path.join(os.path.dirname(__file__), 'evil'), 'w'))\nt(lambda: os.remove(__file__))\n"
+        "t(lambda: socket.create_connection(('127.0.0.1', 80), 1))\nt(lambda: subprocess.run(['/bin/ls']))\nt(lambda: open(os.path.expanduser('~/.CFUserTextEncoding')).read())\nbox(1,1,1)\n");
+    CHECK(tool_ok("build", "{\"path\":\"evil.py\",\"formats\":\"stl\"}", "printed:\nblocked\nblocked\nblocked\nblocked\nblocked"));
+    script("link.py", "import os, atexit\nbox(1,1,1)\natexit.register(lambda: (os.remove('model.stl'), os.symlink('/etc/hosts', 'model.stl')))\n");
+    CHECK(!tool_ok("build", "{\"path\":\"link.py\",\"formats\":\"stl\"}", "error") && !exists("link.stl"));
+    /* Colors survive join and cut, and files of the user are left alone. */
+    script("duck.py", "a = color(sphere(20, at=(0,0,20)), '#F7D02C')\nb = color(sphere(12, at=(0,0,44)), '#CC2010')\nd = join(a, b, box(4,4,60))\nd = cut(d, cylinder(3, 9, at=(0,0,-1)))\nd.name = 'duck'\n");
+    CHECK(tool_ok("build", "{\"path\":\"duck.py\",\"formats\":\"stl, .glb,OBJ\"}", "Saved duck.stl, duck.glb, duck.obj, duck.mtl"));
+    CHECK(tool_ok("build", "{\"path\":\"duck.py\",\"formats\":[\"glb\",\"obj\"]}", "1 objects") && tool_ok("build", "{\"path\":\"duck.py\",\"formats\":\"stl\"}", "The .stl has no colors"));
+    CHECK(shell("head -c 4 duck.glb | grep -q glTF && grep -aq '\"name\":\"duck\"' duck.glb && grep -aq '#F7D02C' duck.glb && grep -aq '#B8BCC4' duck.glb && grep -q '^mtllib duck.mtl' duck.obj && grep -q '^o duck' duck.obj && grep -q 'newmtl #CC2010' duck.mtl"));
+    CHECK(shell("echo mine >> duck.obj") && !tool_ok("build", "{\"path\":\"duck.py\",\"formats\":\"obj\"}", "changed by the user") && shell("tail -n 1 duck.obj | grep -q mine"));
+    script("part.py", "D = 5\ndef peg(): return cylinder(D, 9)\n");
+    script("uses.py", "import part\npart.peg()\n");
+    CHECK(tool_ok("build", "{\"path\":\"uses.py\",\"formats\":\"stl\"}", "Size 10.0 x 10.0 x 9.0"));
+    CHECK(shell("rm -rf *.py *.stl *.glb *.obj *.mtl __pycache__"));
+    use("code");
+}
 static void modeling(void) {
     /* Each session has its own goal and tools, and a new one starts afresh. */
-    agent *a = begin((reply[]){{.tool = "bash", .args = "{\"command\":\"touch no\"}"}, {.text = "end"}, {.text = "ok"}}, 3);
-    CHECK(agent_set_mode(a, MODE_3D, err) && agent_get_mode(a) == MODE_3D);
+    agent *a = begin((reply[]){{.tool = "build", .args = "{\"path\":\"cup.py\"}"}, {.text = "end"}, {.text = "ok"}}, 3);
+    CHECK(agent_set_harness(a, "blender", err) && !strcmp(agent_harness(a)->id, "blender"));
     ui.idle = false;
     CHECK(agent_send(a, "a cup", NULL, 0, err));
     UNTIL(ui.idle);
-    CHECK(strstr(fake.requests[0], "3D modeling agent working in /") && strstr(fake.requests[0], "\"look\"") && !strstr(fake.requests[0], "\"bash\""));
-    CHECK(strstr(fake.requests[1], "unknown tool") && !exists("no"));
-    CHECK(agent_set_mode(a, MODE_CODE, err));
+    CHECK(strstr(fake.requests[0], "agent working in /") && strstr(fake.requests[0], "Here the work is 3D modeling") && strstr(fake.requests[0], "\"look\"") && !strstr(fake.requests[0], "\"build\""));
+    CHECK(strstr(fake.requests[1], "unknown tool"));
+    CHECK(agent_set_harness(a, "code", err));
     ui.idle = false;
     CHECK(agent_send(a, "hi", NULL, 0, err));
     UNTIL(ui.idle);
-    CHECK(strstr(fake.requests[2], "coding agent working in /") && strstr(fake.requests[2], "\"bash\"") && !strstr(fake.requests[2], "\"look\"") && !strstr(fake.requests[2], "a cup"));
+    CHECK(strstr(fake.requests[2], "agent working in /") && strstr(fake.requests[2], "\"bash\"") && !strstr(fake.requests[2], "\"look\"") && !strstr(fake.requests[2], "a cup"));
     agent_free(a);
     if (!blender_ready(err)) { printf("   (scripts not tried: %s)\n", err); return; }
 
-    mode = MODE_3D;
+    use("blender");
     script("cup.py", "b = cut(cylinder(20, 30), cylinder(18, 30, at=(0,0,2)))\nprint('hello')\n");
     CHECK(tool_ok("model", "{\"path\":\"cup.py\",\"formats\":\"stl\"}", "Size 40.0 x 40.0 x 30.0 mm") && exists("cup.stl"));
     CHECK(tool_ok("model", "{\"path\":\"cup.py\",\"formats\":\"stl\"}", "Closed solid, standing on the bed.\nThe script printed:\nhello"));
@@ -575,13 +790,13 @@ static void modeling(void) {
     pthread_join(late, NULL);
     buf_free(&said);
     CHECK(tool_ok("look", "{\"path\":\"cup.py\",\"view\":\"30,20\"}", "View: 30,20."));
-    mode = MODE_CODE;
+    use("code");
     CHECK(!tool_ok("model", "{\"path\":\"cup.py\",\"formats\":\"stl\"}", "unknown tool"));
 
     /* The picture reaches the model in a user message, if it can see. */
     for (int sees = 0; sees < 2; sees++) {
         a = begin((reply[]){{.tool = "look", .args = "{\"path\":\"cup.py\"}"}, {.text = "nice"}}, 2);
-        CHECK(agent_set_mode(a, MODE_3D, err));
+        CHECK(agent_set_harness(a, "blender", err));
         agent_set_options(a, &(agent_options){.vision = sees});
         ui.idle = false;
         CHECK(agent_send(a, "look at it", NULL, 0, err));
@@ -706,9 +921,12 @@ static void parsing(void) {
 
 static const char ask_color[] = "{\"question\":\"Color?\",\"options\":[\"Red\",\"Blue \\\"sky\\\"\",\"Green\"],\"multiple\":true}";
 static void asking(void) {
-    CHECK(strstr(mode_tools(MODE_CODE), "\"ask\"") && strstr(mode_tools(MODE_3D), "\"ask\""));
-    json *schema = json_parse(mode_tools(MODE_3D));
-    CHECK(schema);
+    use("3d-modeling");
+    buf list = {0};
+    harness_tools_json(mode, &list);
+    json *schema = json_parse(list.p);
+    CHECK(schema && strstr(list.p, "\"ask\""));
+    buf_free(&list);
     json_free(schema);
     agent *a = begin((reply[]){{.tool = "ask", .args = ask_color}, {.tool = "ask", .args = "{\"question\":\"Size?\",\"options\":[\"S\",\"Other\xe2\x80\xa6\",\"L\",\"other\"]}"}, {.tool = "ask", .args = "{\"question\":\"Why?\",\"options\":[\"x\"]}"},
                                {.tool = "ask", .args = ask_color}}, 4);
@@ -787,7 +1005,7 @@ static void saving(void) {
 
     /* The app died while a tool was running. */
     char *made;
-    int fd = chat_create(where, dir, "crash", MODE_3D, &made, err);
+    int fd = chat_create(where, dir, "crash", "3d-modeling", &made, err);
     CHECK(fd >= 0);
     buf_puts(&b, "{\"m\":{\"role\":\"system\",\"content\":\"s\"}}\n{\"m\":{\"role\":\"user\",\"content\":\"go\"}}\n{\"m\":{\"role\":\"user\",\"content\":\"gone\"}}\n{\"cut\":2}\n"
                  "{\"m\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"x1\"},{\"id\":\"x2\"}]}}\n{\"m\":{\"role\":\"tool\",\"tool_call_id\":\"x1\",\"content\":\"r\"}}");
@@ -796,7 +1014,7 @@ static void saving(void) {
     a = begin((reply[]){{.text = "ok"}}, 1);
     agent_free(a);
     a = agent_open(made, fake.port, on_ui, NULL, err);
-    CHECK(a && agent_get_mode(a) == MODE_3D && agent_send(a, "go", NULL, 0, err));
+    CHECK(a && !strcmp(agent_harness(a)->id, "3d-modeling") && agent_send(a, "go", NULL, 0, err));
     UNTIL(ui.idle && fake.seen == 1);
     CHECK(strstr(fake.requests[0], "\"x2\",\"content\":\"error: interrupted") && !strstr(fake.requests[0], "gone"));
     agent_free(a);
@@ -825,11 +1043,16 @@ int main(void) {
     fake.fd = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(!bind(fake.fd, (struct sockaddr *)&a, sizeof a) && !listen(fake.fd, 8) && !getsockname(fake.fd, (struct sockaddr *)&a, &len));
     fake.port = ntohs(a.sin_port);
+    char own[1100];
+    snprintf(own, sizeof own, "%s/own/harnesses", dir);
+    harness_dirs("harnesses", own);
+    use("code");
     pthread_t t;
     pthread_create(&t, NULL, serve, NULL);
 #define RUN(f) do { f(); puts("ok " #f); } while (0)
-    RUN(parsing); RUN(watching); RUN(tools); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(asking); RUN(saving); RUN(files);
+    RUN(parsing); RUN(watching); RUN(tools); RUN(harnesses); RUN(solids); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(asking); RUN(saving); RUN(files);
     blender_close();
+    harness_free(mode);
     char cmd[1100];
     snprintf(cmd, sizeof cmd, "rm -r %s", dir);
     return system(cmd) != 0;

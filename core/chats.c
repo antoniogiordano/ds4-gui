@@ -14,18 +14,17 @@
 
 static bool parse_head(const char *line, chat_info *c) {
     json *j = json_parse(line);
-    const char *folder = json_str(json_get(j, "folder")), *title = json_str(json_get(j, "title")), *mode = json_str(json_get(j, "mode"));
-    bool ok = json_num(json_get(j, "chat"), 0) == 1 && folder && title && mode;
+    const char *folder = json_str(json_get(j, "folder")), *title = json_str(json_get(j, "title")), *h = json_str(json_get(j, "harness")), *mode = json_str(json_get(j, "mode"));
+    bool ok = json_num(json_get(j, "chat"), 0) == 1 && folder && title && (h || mode);
     if (ok) {
         c->folder = xstrdup(folder);
         c->title = xstrdup(title);
-        c->mode = MODE_CODE;
-        for (int m = 0; m < MODE_COUNT; m++) if (!strcmp(mode, mode_name((agent_mode)m))) c->mode = (agent_mode)m;
+        c->harness = xstrdup(h ? h : !strcmp(mode, "3D Modeling") ? "blender" : "code"); /* mode: chats from before harnesses */
     }
     json_free(j);
     return ok;
 }
-static void clear(chat_info *c) { free(c->file); free(c->folder); free(c->title); *c = (chat_info){0}; }
+static void clear(chat_info *c) { free(c->file); free(c->folder); free(c->title); free(c->harness); *c = (chat_info){0}; }
 void chats_free(chat_info *c, size_t n) {
     for (size_t i = 0; i < n; i++) clear(&c[i]);
     free(c);
@@ -79,7 +78,7 @@ static bool make_dirs(const char *dir) {
     for (char *s = p + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(p, 0700); *s = '/'; }
     return !mkdir(p, 0700) || errno == EEXIST;
 }
-int chat_create(const char *dir, const char *folder, const char *title, agent_mode mode, char **file, char err[ERR_MAX]) {
+int chat_create(const char *dir, const char *folder, const char *title, const char *harness, char **file, char err[ERR_MAX]) {
     char day[32], path[PATH_MAX];
     time_t now = time(NULL);
     struct tm t;
@@ -94,8 +93,8 @@ int chat_create(const char *dir, const char *folder, const char *title, agent_mo
     buf_json(&b, folder);
     buf_puts(&b, ",\"title\":");
     buf_json(&b, title);
-    buf_puts(&b, ",\"mode\":");
-    buf_json(&b, mode_name(mode));
+    buf_puts(&b, ",\"harness\":");
+    buf_json(&b, harness);
     buf_puts(&b, "}");
     if (!chat_write(fd, &b)) {
         snprintf(err, ERR_MAX, "%s", strerror(errno));

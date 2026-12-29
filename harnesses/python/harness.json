@@ -1,0 +1,10 @@
+{
+  "name": "Python",
+  "extends": "code",
+  "welcome": "What shall we do in Python?\nAsk for a change to the project, or drop images and files here.",
+  "commands": [
+    { "name": "test", "description": "Run the tests of the project with pytest.",
+      "command": "uv run --with pytest pytest -q ${path:+\"$path\"}",
+      "parameters": { "path": "One test file or folder. Leave it out to run them all." }, "approval": "ask" }
+  ]
+}

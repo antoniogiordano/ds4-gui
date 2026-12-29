@@ -43,7 +43,7 @@ typedef struct {
 struct agent {
     char *root;
     int port;
-    agent_mode mode;
+    harness *h;                                /* used by the worker while busy */
     agent_options next, now;                   /* next: set by the interface, taken by agent_send; owns opening */
     attachment given;                          /* the last picture from the user */
     buf last_call;                             /* worker: to notice the same call again */
@@ -146,6 +146,15 @@ static void show_tool(agent *a, const call *c, const json *args, tool_status s, 
     bool edit = !strcmp(name, "edit");
     char *title = xstrdup(cmd ? cmd : path ? path : "");
     title[strcspn(title, "\n")] = 0;
+    const harness_tool *t = harness_find(a->h, name);
+    buf own = {0};                             /* not a native tool: show all that will run */
+    if (args && t && t->kind != TOOL_NATIVE) {
+        buf_printf(&own, t->kind == TOOL_COMMAND ? "%s" : "MCP server: %s", t->command);
+        for (const json *v = args->type == JSON_OBJ ? args->child : NULL; v; v = v->next) {
+            buf_printf(&own, "\n%s = ", v->key);
+            if (json_str(v)) buf_puts(&own, v->str); else json_write(&own, v);
+        }
+    }
     const char *options[ASK_MAX];
     size_t noptions = 0;
     if (!strcmp(name, "ask")) {
@@ -156,10 +165,11 @@ static void show_tool(agent *a, const call *c, const json *args, tool_status s, 
     }
     a->fn(a->ctx, &(agent_event){
         .type = EV_ITEM, .id = c->id, .kind = ITEM_TOOL, .status = s, .name = name, .title = title, .output = output, .files = image, .file_count = image && image->data,
-        .detail = cmd ? cmd : !strcmp(name, "write") ? json_str(json_get(args, "content")) : NULL,
+        .detail = own.len ? own.p : cmd ? cmd : !strcmp(name, "write") ? json_str(json_get(args, "content")) : NULL,
         .old_text = edit ? json_str(json_get(args, "old")) : NULL, .new_text = edit ? json_str(json_get(args, "new")) : NULL,
         .options = options, .option_count = noptions, .multiple = json_get(args, "multiple") && json_get(args, "multiple")->num != 0});
     free(title);
+    buf_free(&own);
     if (s != TOOL_OK && s != TOOL_FAILED && s != TOOL_DENIED) return;
     buf b = {0};
     buf_printf(&b, "{\"id\":%d,\"tool\":", c->id);
@@ -291,7 +301,9 @@ static int ask_once(agent *a, turn *t) {
     if (a->now.think == THINK_OFF || t->no_think) buf_puts(&b, "\"think\":false,");
     else buf_printf(&b, "\"reasoning_effort\":\"%s\",", a->now.think == THINK_LOW ? "low" : "high");
     if (inject) { buf_puts(&b, "\"inject\":"); buf_json(&b, inject); buf_puts(&b, ","); }
-    buf_printf(&b, "\"tools\":%s,\"temperature\":0.3,\"stream\":true,\"stream_options\":{\"include_usage\":true}}", mode_tools(a->mode));
+    buf_puts(&b, "\"tools\":");
+    harness_tools_json(a->h, &b);
+    buf_puts(&b, ",\"temperature\":0.3,\"stream\":true,\"stream_options\":{\"include_usage\":true}}");
     char err[ERR_MAX] = "";
     int r = http_request(a->port, "POST", "/v1/chat/completions", b.p, 0, &a->stop, on_data, t, err);
     buf_free(&b);
@@ -415,7 +427,9 @@ static char *question(agent *a, const call *c, const json *args, tool_status *s)
 /* write, edit and model cannot leave the project. Files in .git can still run
  * commands later, through hooks and settings, so those are always asked. */
 static bool must_ask(agent *a, const char *name, const json *args) {
-    if (!tool_exists(a->mode, name) || !tool_needs_approval(name)) return false; /* unknown: refused, not asked */
+    const harness_tool *t = harness_find(a->h, name);
+    if (!t || !t->ask) return false;           /* unknown: refused, not asked */
+    if (t->kind != TOOL_NATIVE) return true;
     if (!atomic_load(&a->auto_edit) || (strcmp(name, "write") && strcmp(name, "edit") && strcmp(name, "model"))) return true;
     const char *p = json_str(json_get(args, "path"));
     while (p && *p) {
@@ -443,14 +457,14 @@ static void run_call(agent *a, const call *c, buf *pictures) {
     char *out;
     if (atomic_load(&a->stop)) out = xstrdup("error: stopped by the user");
     else if (!args || args->type != JSON_OBJ) out = xstrdup("error: arguments are not a JSON object");
-    else if (!strcmp(name, "ask")) out = question(a, c, args, &s);
+    else if (!strcmp(name, "ask") && harness_find(a->h, "ask")) out = question(a, c, args, &s);
     else if (must_ask(a, name, args) && !approved(a, c, args)) {
         s = TOOL_DENIED;
         out = xstrdup(atomic_load(&a->stop) ? "stopped by the user" : "The user denied this action. Do not retry it: ask or try another way.");
     } else {
         bool ok;
         show_tool(a, c, args, TOOL_RUNNING, NULL, NULL);
-        out = tool_run(a->mode, a->root, name, args, &a->stop, &ok, &image, a->given.data ? &a->given : NULL);
+        out = tool_run(a->h, a->root, name, args, &a->stop, &ok, &image, a->given.data ? &a->given : NULL);
         if (ok) s = TOOL_OK;
     }
     /* The same call with the same result teaches the model nothing. */
@@ -544,6 +558,15 @@ static bool compact(agent *a, size_t *request, const char *lost) {
 static void *work(void *arg) {
     agent *a = arg;
     size_t mark = a->nmessages - 1;            /* the user's message */
+    buf notes = {0};
+    harness_connect(a->h, a->root, &a->stop, &notes);
+    for (char *s = notes.p; s; ) {
+        char *end = strchr(s, '\n');
+        if (end) *end++ = 0;
+        if (!atomic_load(&a->stop)) say(a, ITEM_NOTE, s);
+        s = end;
+    }
+    buf_free(&notes);
     bool more = true, first = true;
     int overflows = 0, bad_calls = 0;          /* in a row */
     while (more) {
@@ -621,12 +644,14 @@ static void *work(void *arg) {
 static void start_history(agent *a) {         /* of a chat not saved yet */
     buf text = {0}, b = {0};
     truncate_to(a, 0);
-    const char *goal = mode_goal(a->mode), *at = strstr(goal, "%s");
-    buf_add(&text, goal, (size_t)(at - goal));
-    buf_puts(&text, a->root);
-    buf_puts(&text, at + 2);
-    buf_puts(&text, " When the request leaves open something that changes the result and only the user can know, use ask before starting; decide the rest yourself."
-                    " Always answer in the language of the user's latest message.");
+    const char *s = a->h->prompt;
+    for (const char *at; (at = strstr(s, "{folder}")); s = at + 8) {
+        buf_add(&text, s, (size_t)(at - s));
+        buf_puts(&text, a->root);
+    }
+    buf_puts(&text, s);
+    if (harness_find(a->h, "ask")) buf_puts(&text, " When the request leaves open something that changes the result and only the user can know, use ask before starting; decide the rest yourself.");
+    buf_puts(&text, " Always answer in the language of the user's latest message.");
     buf_puts(&b, "{\"role\":\"system\",\"content\":");
     buf_json(&b, text.p);
     buf_puts(&b, "}");
@@ -639,6 +664,7 @@ agent *agent_new(const char *folder, int port, agent_event_fn fn, void *ctx, cha
     if (!root) { snprintf(err, ERR_MAX, "The folder does not exist: %s", folder); return NULL; }
     agent *a = xcalloc(1, sizeof *a);
     a->root = root;
+    a->h = harness_load("code");
     a->port = port;
     a->fn = fn;
     a->ctx = ctx;
@@ -667,7 +693,7 @@ static void title_of(const char *text, const attachment *files, size_t count, ch
 static void start_saving(agent *a, const char *title) {
     char err[ERR_MAX] = "", text[ERR_MAX + 64];
     if (!a->dir || a->file) return;
-    if ((a->fd = chat_create(a->dir, a->root, title, a->mode, &a->file, err)) < 0) {
+    if ((a->fd = chat_create(a->dir, a->root, title, a->h->id, &a->file, err)) < 0) {
         snprintf(text, sizeof text, "This chat cannot be saved: %s", err);
         say(a, ITEM_ERROR, text);
         return;
@@ -761,7 +787,8 @@ agent *agent_open(const char *file, int port, agent_event_fn fn, void *ctx, char
     if (a) {
         json **items = NULL;
         size_t n = 0;
-        a->mode = info.mode;
+        harness_free(a->h);
+        a->h = harness_load(info.harness);
         truncate_to(a, 0);
         for (char *p = text, *nl; (nl = strchr(p, '\n')); p = nl + 1) { /* what follows the last newline was cut by a crash */
             *nl = 0;
@@ -801,7 +828,7 @@ agent *agent_open(const char *file, int port, agent_event_fn fn, void *ctx, char
         }
         close_calls(a);
     }
-    free(info.file); free(info.folder); free(info.title);
+    free(info.file); free(info.folder); free(info.title); free(info.harness);
     free(text);
     return a;
 }
@@ -823,6 +850,7 @@ static size_t longest_ticks(const char *s) {
 
 bool agent_send(agent *a, const char *text, attachment *files, size_t count, char err[ERR_MAX]) {
     if (agent_busy(a)) { snprintf(err, ERR_MAX, "The agent is already working"); return false; }
+    if (a->h->problem) { snprintf(err, ERR_MAX, "This harness cannot be used. %s", a->h->problem); return false; }
     if (!text[strspn(text, " \t\r\n")] && !count) { snprintf(err, ERR_MAX, "Empty message"); return false; }
     if (count > ATTACH_MAX) { snprintf(err, ERR_MAX, "At most %d attachments per message", ATTACH_MAX); return false; }
     join(a);
@@ -917,13 +945,15 @@ bool agent_reset(agent *a, char err[ERR_MAX]) {
     a->fn(a->ctx, &(agent_event){.type = EV_RESET});
     return true;
 }
-bool agent_set_mode(agent *a, agent_mode m, char err[ERR_MAX]) {
-    if (m == a->mode) return true;
+bool agent_set_harness(agent *a, const char *id, char err[ERR_MAX]) {
     if (agent_busy(a)) { snprintf(err, ERR_MAX, "The agent is working: press Stop first"); return false; }
-    a->mode = m;                               /* idle, so the worker is not reading it */
+    harness *h = harness_load(id);             /* id may be the one in a->h */
+    join(a);
+    harness_free(a->h);
+    a->h = h;
     return agent_reset(a, err);
 }
-agent_mode agent_get_mode(const agent *a) { return a->mode; }
+const harness *agent_harness(const agent *a) { return a->h; }
 void agent_set_options(agent *a, const agent_options *o) {
     const char *s = o->opening ? o->opening : "";
     s += strspn(s, " \t\r\n");
@@ -944,6 +974,7 @@ void agent_free(agent *a) {
     attach_free(&a->given);
     truncate_to(a, 0);
     free(a->messages);
+    harness_free(a->h);
     free(a->root);
     free(a->dir);
     free(a->other);

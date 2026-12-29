@@ -1,0 +1,11 @@
+{
+  "name": "3D Modeling",
+  "extends": "code",
+  "icon": "cube",
+  "welcome": "What shall we model?\nDescribe the object and its size, or drop a photo or a sketch here.",
+  "commands": [
+    { "name": "build", "description": "Build the model of a script, measure it and save the files next to the script.",
+      "command": "bash \"$HARNESS/build.sh\"",
+      "parameters": { "path": "The .py script.", "formats": "One or more of stl, glb, obj, separated by commas." }, "approval": "never" }
+  ]
+}

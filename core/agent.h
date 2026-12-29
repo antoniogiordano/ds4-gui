@@ -55,8 +55,9 @@ void agent_answer(agent *a, int tool_id, bool allow);
 void agent_choose(agent *a, int tool_id, unsigned picked, const char *other);
 void agent_stop(agent *a);
 bool agent_reset(agent *a, char err[ERR_MAX]);
-bool agent_set_mode(agent *a, agent_mode m, char err[ERR_MAX]); /* a new one starts a new conversation */
-agent_mode agent_get_mode(const agent *a);
+/* Reads the harness again from disk and starts a new conversation. */
+bool agent_set_harness(agent *a, const char *id, char err[ERR_MAX]);
+const harness *agent_harness(const agent *a);  /* never NULL; good until the next agent_set_harness or agent_free */
 /* From the next message. The opening starts the first reply to each message:
  * its reasoning, or its text with THINK_OFF. */
 typedef enum { THINK_OFF, THINK_LOW, THINK_HIGH } think_level;
