@@ -7,8 +7,13 @@
 #include "../core/md.h"
 #include "../core/server.h"
 #include "../core/tools.h"
+#include "../core/system.h"
+#ifdef __APPLE__
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
+#else
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#endif
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -41,9 +46,9 @@ static void event(int fd, const char *a, const char *text, const char *z) {
 static void *serve(void *arg) {
     (void)arg;
     for (;;) {
-        int fd = accept(fake.fd, NULL, NULL), on = 1;
+        int fd = accept(fake.fd, NULL, NULL);
         if (fd < 0) return NULL;
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+        sys_no_sigpipe(fd);
         buf b = {0};
         char data[4096], *end = NULL;
         size_t need = 0;
@@ -95,12 +100,13 @@ static void *serve(void *arg) {
 
 static bool tool_ok(const char *name, const char *args, const char *expect);
 static struct { pthread_mutex_t lock; int waiting, running, tokens, options, items; bool idle; item_kind kind; char last[600], text[600], think[600], output[600], detail[600]; } ui = {.lock = PTHREAD_MUTEX_INITIALIZER};
+static void more(char *s, const char *add, size_t size) { size_t n = strlen(s); snprintf(s + n, size - n, "%s", add); }
 static void on_ui(void *ctx, const agent_event *e) {
     (void)ctx;
     pthread_mutex_lock(&ui.lock);
     if (e->type == EV_STATUS) { ui.idle = !e->busy; ui.tokens = e->tokens; }
-    if (e->type == EV_APPEND && e->field == FIELD_TEXT) strlcat(ui.text, e->text, sizeof ui.text);
-    if (e->type == EV_APPEND && e->field == FIELD_REASONING) strlcat(ui.think, e->text, sizeof ui.think);
+    if (e->type == EV_APPEND && e->field == FIELD_TEXT) more(ui.text, e->text, sizeof ui.text);
+    if (e->type == EV_APPEND && e->field == FIELD_REASONING) more(ui.think, e->text, sizeof ui.think);
     if (e->type == EV_ITEM) {
         ui.kind = e->kind;
         ui.items++;
@@ -382,29 +388,60 @@ static void failures(void) {
     CHECK(server_probe(fake.port, &m) && m.vision && m.inject && m.context == 32768 && !server_probe(1, &m));
 }
 
-static void files(void) {
-    attachment f[2] = {0}, bad;
-    size_t w = 2000, h = 1000;                 /* transparent, with a red dot */
+/* A transparent picture with a red square, and what is in one. */
+static char *png(int w, int h, size_t *size) {
+    char *out;
+#ifdef __APPLE__
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef g = CGBitmapContextCreate(NULL, w, h, 8, 0, cs, (uint32_t)kCGImageAlphaPremultipliedLast);
+    CGContextRef g = CGBitmapContextCreate(NULL, (size_t)w, (size_t)h, 8, 0, cs, (uint32_t)kCGImageAlphaPremultipliedLast);
     CGContextSetRGBFillColor(g, 1, 0, 0, 1);
-    CGContextFillRect(g, CGRectMake(900, 400, 200, 200));
+    CGContextFillRect(g, CGRectMake(w / 2 - 100, h / 2 - 100, 200, 200));
     CGImageRef img = CGBitmapContextCreateImage(g);
-    CFMutableDataRef png = CFDataCreateMutable(NULL, 0);
-    CGImageDestinationRef d = CGImageDestinationCreateWithData(png, CFSTR("public.png"), 1, NULL);
+    CFMutableDataRef data = CFDataCreateMutable(NULL, 0);
+    CGImageDestinationRef d = CGImageDestinationCreateWithData(data, CFSTR("public.png"), 1, NULL);
     CGImageDestinationAddImage(d, img, NULL);
     CHECK(CGImageDestinationFinalize(d));
-    CHECK(!attach_load("a.png", CFDataGetBytePtr(png), (size_t)CFDataGetLength(png), false, &bad, err) && strstr(err, "cannot see"));
-    CHECK(attach_load("/x/a.png", CFDataGetBytePtr(png), (size_t)CFDataGetLength(png), true, &f[0], err));
-    CFRelease(d); CFRelease(png); CGImageRelease(img); CGContextRelease(g); CGColorSpaceRelease(cs);
-    CHECK(!strcmp(f[0].name, "a.png") && !memcmp(f[0].data, "\xff\xd8\xff", 3));
-    CFDataRef jd = CFDataCreate(NULL, (const UInt8 *)f[0].data, (CFIndex)f[0].len);
+    *size = (size_t)CFDataGetLength(data);
+    out = memcpy(xcalloc(1, *size), CFDataGetBytePtr(data), *size);
+    CFRelease(d); CFRelease(data); CGImageRelease(img); CGContextRelease(g); CGColorSpaceRelease(cs);
+#else
+    GdkPixbuf *p = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, w, h), *dot = gdk_pixbuf_new_subpixbuf(p, w / 2 - 100, h / 2 - 100, 200, 200);
+    gchar *data;
+    gdk_pixbuf_fill(p, 0);
+    gdk_pixbuf_fill(dot, 0xff0000ff);
+    CHECK(gdk_pixbuf_save_to_buffer(p, &data, size, "png", NULL, NULL));
+    out = memcpy(xcalloc(1, *size), data, *size);
+    g_free(data); g_object_unref(dot); g_object_unref(p);
+#endif
+    return out;
+}
+static void look_at(const char *data, size_t len, int *w, int *h, int *corner) {
+#ifdef __APPLE__
+    CFDataRef jd = CFDataCreate(NULL, (const UInt8 *)data, (CFIndex)len);
     CGImageSourceRef s = CGImageSourceCreateWithData(jd, NULL);
-    img = CGImageSourceCreateImageAtIndex(s, 0, NULL);
-    CHECK(CGImageGetWidth(img) == 768 && CGImageGetHeight(img) == 384);
+    CGImageRef img = CGImageSourceCreateImageAtIndex(s, 0, NULL);
     CFDataRef px = CGDataProviderCopyData(CGImageGetDataProvider(img));
-    CHECK(CFDataGetBytePtr(px)[0] > 250);      /* white, not black */
+    *w = (int)CGImageGetWidth(img); *h = (int)CGImageGetHeight(img); *corner = CFDataGetBytePtr(px)[0];
     CFRelease(px); CGImageRelease(img); CFRelease(s); CFRelease(jd);
+#else
+    GdkPixbufLoader *l = gdk_pixbuf_loader_new();
+    CHECK(gdk_pixbuf_loader_write(l, (const guchar *)data, len, NULL) && gdk_pixbuf_loader_close(l, NULL));
+    GdkPixbuf *p = gdk_pixbuf_loader_get_pixbuf(l);
+    *w = gdk_pixbuf_get_width(p); *h = gdk_pixbuf_get_height(p); *corner = gdk_pixbuf_read_pixels(p)[0];
+    g_object_unref(l);
+#endif
+}
+static void files(void) {
+    attachment f[2] = {0}, bad;
+    size_t size;
+    int w, h, corner;
+    char *red = png(2000, 1000, &size);
+    CHECK(!attach_load("a.png", red, size, false, &bad, err) && strstr(err, "cannot see"));
+    CHECK(attach_load("/x/a.png", red, size, true, &f[0], err));
+    free(red);
+    CHECK(!strcmp(f[0].name, "a.png") && !memcmp(f[0].data, "\xff\xd8\xff", 3));
+    look_at(f[0].data, f[0].len, &w, &h, &corner);
+    CHECK(w == 768 && h == 384 && corner > 250); /* white, not black */
 
     CHECK(!attach_load("x.bin", "a\0b", 3, true, &bad, err) && !attach_load("x.pdf", "%PDF-1.4 ", 9, true, &bad, err) == false);
     attach_free(&bad);
@@ -699,7 +736,7 @@ static void harnesses(void) {
     a = agent_open(file, fake.port, on_ui, NULL, err);
     CHECK(a && !strcmp(agent_harness(a)->id, "served") && !agent_send(a, "hi", NULL, 0, err) && strstr(err, "\"served\" does not exist"));
     agent_free(a);
-    CHECK(shell("sed -i '' 's/\"harness\":\"served\"/\"mode\":\"3D Modeling\"/' own/chats/*") && (a = agent_open(file, fake.port, on_ui, NULL, err)) && !strcmp(agent_harness(a)->id, "blender"));
+    CHECK(shell("sed -i.old 's/\"harness\":\"served\"/\"mode\":\"3D Modeling\"/' own/chats/* && rm own/chats/*.old") && (a = agent_open(file, fake.port, on_ui, NULL, err)) && !strcmp(agent_harness(a)->id, "blender"));
     agent_free(a);
     free(file);
     CHECK(shell("rm -r own"));
@@ -726,10 +763,10 @@ static void solids(void) {
     script("more.py", "cup = lathe([(0,0),(30,0),(35,60),(33,60),(28,3),(0,3)])\njoin(cup, tube([(31.5,0,50),(50,0,48),(50,0,20),(30,0,15)], 6), move(rotate(round_edges(box(4,4,20), 1), y=90), 30, 0, 5))\n");
     CHECK(tool_ok("build", "{\"path\":\"more.py\",\"formats\":\"stl\"}", "Closed solid, standing on the bed."));
     /* A script cannot touch anything, nor hand over a file of the user through a link. */
-    script("evil.py", "import os, socket, subprocess\n"
+    script("evil.py", "import os, socket, subprocess, sys\n"
         "def t(f):\n try: f(); print('ALLOWED')\n except Exception as e: print('blocked')\n"
         "t(lambda: open(os.path.join(os.path.dirname(__file__), 'evil'), 'w'))\nt(lambda: os.remove(__file__))\n"
-        "t(lambda: socket.create_connection(('127.0.0.1', 80), 1))\nt(lambda: subprocess.run(['/bin/ls']))\nt(lambda: open(os.path.expanduser('~/.CFUserTextEncoding')).read())\nbox(1,1,1)\n");
+        "t(lambda: socket.create_connection(('127.0.0.1', 80), 1))\nt(lambda: subprocess.run(['/bin/ls']) if sys.platform == 'darwin' else 1/0)\nt(lambda: open(os.path.expanduser('~/.CFUserTextEncoding' if sys.platform == 'darwin' else '~/.bashrc')).read())\nbox(1,1,1)\n");
     CHECK(tool_ok("build", "{\"path\":\"evil.py\",\"formats\":\"stl\"}", "printed:\nblocked\nblocked\nblocked\nblocked\nblocked"));
     script("link.py", "import os, atexit\nbox(1,1,1)\natexit.register(lambda: (os.remove('model.stl'), os.symlink('/etc/hosts', 'model.stl')))\n");
     CHECK(!tool_ok("build", "{\"path\":\"link.py\",\"formats\":\"stl\"}", "error") && !exists("link.stl"));
@@ -781,7 +818,7 @@ static void drawings(void) {
     /* The picture of the user, and one of the project, next to the drawing. */
     attachment photo;
     char p[1200];
-    CHECK(shell("printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -D > dot.png"));
+    CHECK(shell("printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -d > dot.png"));
     snprintf(p, sizeof p, "%s/dot.png", dir);
     CHECK(attach_load(p, NULL, 0, true, &photo, err));
     args = json_parse("{\"path\":\"sun.svg\",\"reference\":\"attached\"}");
@@ -797,6 +834,10 @@ static void drawings(void) {
     use("code");
 }
 static void modeling(void) {
+#ifndef __APPLE__
+    printf("   (not tried: the Blender harness is only for macOS)\n");
+    return;
+#endif
     /* Each session has its own goal and tools, and a new one starts afresh. */
     agent *a = begin((reply[]){{.tool = "build", .args = "{\"path\":\"cup.py\"}"}, {.text = "end"}, {.text = "ok"}}, 3);
     CHECK(agent_set_harness(a, "blender", err) && !strcmp(agent_harness(a)->id, "blender"));
@@ -872,7 +913,7 @@ static void modeling(void) {
     CHECK(tool_ok("look", "{\"path\":\"cup.py\",\"view\":\"30,20\"}", "View: 30,20."));
     /* The picture of the user goes to the server, and comes back next to the model. */
     attachment photo;
-    CHECK(shell("base64 -D < dot > dot.png") || shell("printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -D > dot.png"));
+    CHECK(shell("base64 -d < dot > dot.png") || shell("printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -d > dot.png"));
     snprintf(p, sizeof p, "%s/dot.png", dir);
     CHECK(attach_load(p, NULL, 0, true, &photo, err));
     args = json_parse("{\"path\":\"cup.py\",\"reference\":\"attached\"}");
@@ -911,8 +952,8 @@ static void watching(void) {
     live_app idle = {.seconds = 10, .tokens = 8192}, busy = {.busy = true, .seconds = 75};
     live_metric m[LIVE_METRICS];
     char s[256], body[600];
-#define SAMPLE(rest) do { snprintf(body, sizeof body, "{\"pid\":%d,\"context_length\":32768," rest "}", getpid()); \
-        pthread_mutex_lock(&fake.lock); fake.status = body; pthread_mutex_unlock(&fake.lock); live_sample(&l, fake.port); } while (0)
+#define SAMPLE(rest) do { pthread_mutex_lock(&fake.lock); snprintf(body, sizeof body, "{\"pid\":%d,\"context_length\":32768," rest "}", getpid()); \
+        fake.status = body; pthread_mutex_unlock(&fake.lock); live_sample(&l, fake.port); } while (0)
 #define SAYS(app, tone, text) do { live_tone t_ = live_state(&l, app, s, sizeof s); \
         if (t_ != tone || strcmp(s, text)) { fprintf(stderr, "%s:%d: %d %s\n", __FILE__, __LINE__, t_, s); exit(1); } } while (0)
     live_sample(&l, 1);                        /* nobody there */
@@ -1011,6 +1052,14 @@ static void parsing(void) {
     md_block m;
     int n = 0;
     for (; md_next(&p, &m); n++) CHECK(m.type == want[n] && m.len == strlen(text[n]) && !strncmp(m.start, text[n], m.len));
+    static const char *const marks[][2] = {{"a **b** *c* `d<e` & f", "a <b>b</b> <i>c</i> <tt>d&lt;e</tt> &amp; f"}, {"snake_case_name 2 * 3 * 4", "snake_case_name 2 * 3 * 4"},
+        {"**open", "**open"}, {"***x*** _y_", "<b><i>x</i></b> <i>y</i>"}, {"`**`", "<tt>**</tt>"}, {"**a *b* c**", "<b>a <i>b</i> c</b>"}, {"\\*no\\*", "*no*"}, {"", ""},
+        {"[t](https://a.b/?x&y)", "<a href=\"https://a.b/?x&amp;y\">t</a>"}, {"[t](file:///etc/passwd)", "[t](file:///etc/passwd)"}, {"items[i](x)", "items[i](x)"}};
+    for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) {
+        char *out = md_markup(marks[i][0], strlen(marks[i][0]));
+        if (strcmp(out, marks[i][1])) { fprintf(stderr, "%s\n%s\n", marks[i][0], out); exit(1); }
+        free(out);
+    }
     CHECK(n == 6);
 }
 
@@ -1046,7 +1095,7 @@ static size_t count_lines(const char *file, const char *with) {
     size_t n = 0;
     CHECK(s);
     for (char *p = s; (p = strstr(p, with)); p++) n++;
-    free(s); free(i.file); free(i.folder); free(i.title);
+    free(s); free(i.file); free(i.folder); free(i.title); free(i.harness);
     return n;
 }
 static void saving(void) {

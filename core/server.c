@@ -1,14 +1,15 @@
 #include "server.h"
 #include "http.h"
+#include "system.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -98,8 +99,7 @@ pid_t server_start(const char *program, const char *dir, const char *model, int 
     posix_spawn_file_actions_addopen(&fa, 1, log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     posix_spawn_file_actions_adddup2(&fa, 1, 2);
     posix_spawn_file_actions_addchdir_np(&fa, dir);
-    posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
-    int e = posix_spawn(&pid, program ? program : "./ds4-server", &fa, &at, argv, environ);
+    int e = sys_spawn(&pid, program ? program : "./ds4-server", &fa, &at, 0, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
     if (e) { snprintf(err, ERR_MAX, "ds4-server not started: %s", strerror(e)); return 0; }

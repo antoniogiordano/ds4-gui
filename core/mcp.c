@@ -1,4 +1,5 @@
 #include "mcp.h"
+#include "system.h"
 #include "tools.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -90,7 +91,7 @@ mcp *mcp_open(const char *cwd, char *const argv[], char *const env[], const char
     close(out[1]);
     if (!pid) { close(in[1]); close(out[0]); return NULL; }
     fcntl(in[1], F_SETFL, O_NONBLOCK);
-    fcntl(in[1], F_SETNOSIGPIPE, 1);
+    sys_no_sigpipe(in[1]);
     fcntl(out[0], F_SETFL, O_NONBLOCK);
     fcntl(in[1], F_SETFD, FD_CLOEXEC);
     fcntl(out[0], F_SETFD, FD_CLOEXEC);

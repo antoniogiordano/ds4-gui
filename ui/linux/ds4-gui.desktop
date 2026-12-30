@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ds4-gui
+Comment=An agent on a model that runs on your own computer
+Exec="@APP@" %F
+Icon=utilities-terminal
+Categories=Development;
+MimeType=inode/directory;

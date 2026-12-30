@@ -4,7 +4,7 @@ A harness is a folder with two files: `harness.json` (name, tools, MCP servers) 
 make one is the window in Chat > Harnesses… (⇧⌘H). This page is for those who prefer the files, or want to add one to this repository.
 
 - Those of the app are in `harnesses/` here. `make` copies them into the app.
-- Yours are in `~/Library/Application Support/ds4-gui/harnesses`. Updating the app does not touch them.
+- Yours are in `~/Library/Application Support/ds4-gui/harnesses`, on Linux in `~/.local/share/ds4-gui/harnesses`. Updating the app does not touch them.
 
 The name of the folder is the id: small letters, digits and `-`. Do not change it later: chats are saved with it, and one whose
 harness is gone can be read but not go on. The name on screen can change at any time.
@@ -33,7 +33,7 @@ harness is gone can be read but not go on. The name on screen can change at any 
 | `without` | inherited tools to take away, of any kind |
 | `commands` | shell commands to offer as tools |
 | `mcp` | MCP servers |
-| `icon` | an [SF Symbol](https://developer.apple.com/sf-symbols/), or the bundle id of an installed app to use its icon, like `org.blenderfoundation.blender`; inherited when missing |
+| `icon` | an [SF Symbol](https://developer.apple.com/sf-symbols/), or the bundle id of an installed app to use its icon, like `org.blenderfoundation.blender`; on Linux, the name of an icon of the system, like `folder-symbolic`; inherited when missing |
 | `welcome` | text of the empty screen, inherited when missing |
 | `reasoning` | `off`, `low` or `high`: how much the model thinks before it acts. Inherited when missing; when none of them says it, the app's settings decide |
 

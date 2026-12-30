@@ -1,19 +1,22 @@
 # ds4-gui
 
-Mac app that turns a model running on your own computer into an agent that works on a project folder.
+Native app for Mac and Linux that turns a model running on your own computer into an agent that works on a project folder.
 
 It is a separate project, not a fork of [ds4](https://github.com/antirez/ds4) by antirez and not
 affiliated with it: ds4-server runs the model, this app is the client, with the agent loop, the tools and the window. You download
 ds4 on its own and it is never changed; this repository holds none of its source, only the small patches in `patch/`.
 
 - `core/`: all the logic, in C (network, agent loop, tools, permissions, attachments, starting ds4-server).
-- `ui/main.m`: only the window, in Objective-C. It includes the C headers and calls the functions directly.
+- `ui/`: only the window. `ui/main.m` is the one for the Mac, in Objective-C; `ui/linux/` the one for Linux, in C with GTK 4. Both
+  call the same functions of `core/`.
 - `patch/`: three small changes to ds4-server: `inject` (we begin the reasoning), `GET /v1/status` (what it is doing) and
   clearer errors for tool calls it cannot read.
 - `test/`: tests with a fake ds4-server, no model needed.
 - `harnesses/`: what the agent is for: Files, Code, Python, 3D Modeling, Blender. `docs/harnesses.md` explains how to change them and make your own.
 
-## Install
+## Install on a Mac
+
+For Linux, see [below](#install-on-linux).
 
 You need a Mac with Apple Silicon, macOS 14 or later, and Apple's command line tools (`xcode-select --install`).
 
@@ -61,6 +64,35 @@ Some harnesses need more. The others work as they are:
 
 To update: `git pull` in both folders, then `make` here. If `make` stops at `patch`, ds4 changed the lines we modify: go back to
 a ds4 that works (the last one tried is `f2593ef`) and open an issue.
+
+## Install on Linux
+
+**What was tried**: on Ubuntu 24.04 (ARM, in a container) the app and ds4-server build, all the tests pass and the window works with a
+stand-in for the model. **What was not**: a real model, an NVIDIA or AMD card, x86, Wayland, other distributions, dropping or
+pasting files into the window. If you try one, open an issue and say how it went.
+
+ds4 needs a supported graphics card: NVIDIA with CUDA, or AMD Strix Halo with ROCm. Its own README says what to install for them.
+The app needs GTK 4.10 or later and glibc 2.34 or later. On Ubuntu or Debian:
+
+    sudo apt install clang make pkg-config libgtk-4-dev librsvg2-common rsync patch bubblewrap
+
+Put the two projects side by side and download a model, as in steps 1 and 2 for the Mac. Then:
+
+    cd ../ds4-gui
+    make
+    ./ds4-gui-linux/ds4-gui
+
+`make` builds ds4 with its `cuda-generic` target. For another card: `make GPU=cuda-spark` or `make GPU=strix-halo`.
+`make install` adds the app to the menu of your desktop, for your user only; the app stays in this folder, so do not move it.
+
+What differs from the Mac:
+
+- **3D Modeling** runs the scripts of the model in a sandbox made by bubblewrap. Some distributions, like Ubuntu 24.04, may
+  stop programs from making one: then the tool says so and builds nothing.
+- **Blender** works only on the Mac for now.
+- The load of the graphics card is shown for NVIDIA and AMD, when their driver reports it.
+- Files: chats and your harnesses in `~/.local/share/ds4-gui`, settings in `~/.config/ds4-gui`, the log of ds4-server in
+  `~/.local/state/ds4-gui`. Everywhere below, read these for the folders in `~/Library`, and Ctrl for ⌘. F9 hides the list of chats.
 
 ## The model server
 
@@ -153,7 +185,8 @@ from the script: changes made by hand in that window are lost. To work by hand, 
 
 The scripts of `build`, Blender and mcp-for-blender run in a macOS sandbox. Scripts and Blender can read the project but no other
 personal file in your home, write only to a temporary folder, and cannot use the network or start programs. mcp-for-blender can only
-reach that Blender: its telemetry, downloads and paid cloud tools are cut off. The ready-made functions (`box`, `lathe`, `tube`,
+reach that Blender: its telemetry, downloads and paid cloud tools are cut off. On Linux the sandbox of `build` hides your home and
+`/tmp`, except the project, has no network, and what a script starts stays inside it. The ready-made functions (`box`, `lathe`, `tube`,
 `cut`, `join`, `color`...) are in `harnesses/blender/inside.py` for Blender, and in `harnesses/3d-modeling/build.py` without it.
 
 ## Permissions
@@ -181,6 +214,8 @@ points to the downloaded model; the app never changes it.
 ## Tests
 
     make -j4 -k test
+
+On Linux without a screen: `xvfb-run -a make -k test`.
 
 They use a fake ds4-server, so no model is needed. The ones for 3D Modeling need uv, those for Blender also Blender and its MCP server.
 

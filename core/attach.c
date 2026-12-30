@@ -1,7 +1,5 @@
-/* ImageIO and CoreGraphics are plain C libraries, so images stay out of the UI. */
 #include "attach.h"
-#include <CoreGraphics/CoreGraphics.h>
-#include <ImageIO/ImageIO.h>
+#include "system.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,76 +8,6 @@
 #include <unistd.h>
 
 #define FILE_MAX (100u * 1024 * 1024)
-
-static CGImageRef decode(CGImageSourceRef src, int side) {
-    CFNumberRef max = CFNumberCreate(NULL, kCFNumberIntType, &side);
-    const void *k[] = {kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize};
-    const void *v[] = {kCFBooleanTrue, kCFBooleanTrue, max};
-    CFDictionaryRef opt = CFDictionaryCreate(NULL, k, v, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CGImageRef small = CGImageSourceCreateThumbnailAtIndex(src, 0, opt); /* never enlarges */
-    CFRelease(opt);
-    CFRelease(max);
-    return small;
-}
-/* Each image in its own square of the row; one alone keeps its shape. */
-static CFDataRef encode(CGImageRef image) {
-    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
-    CGRect all = CGRectMake(0, 0, (CGFloat)w, (CGFloat)h);
-    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef g = CGBitmapContextCreate(NULL, w, h, 8, 0, rgb, (uint32_t)kCGImageAlphaNoneSkipLast);
-    CFMutableDataRef data = NULL;
-    if (g) {
-        CGContextSetRGBFillColor(g, 1, 1, 1, 1); /* transparency would turn black */
-        CGContextFillRect(g, all);
-        CGContextDrawImage(g, all, image);
-        CGImageRef flat = CGBitmapContextCreateImage(g);
-        data = CFDataCreateMutable(NULL, 0);
-        CGImageDestinationRef dst = CGImageDestinationCreateWithData(data, CFSTR("public.jpeg"), 1, NULL);
-        bool ok = false;
-        if (dst && flat) {
-            double q = 0.9;
-            CFNumberRef quality = CFNumberCreate(NULL, kCFNumberDoubleType, &q);
-            const void *qk[] = {kCGImageDestinationLossyCompressionQuality}, *qv[] = {quality};
-            CFDictionaryRef props = CFDictionaryCreate(NULL, qk, qv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-            CGImageDestinationAddImage(dst, flat, props);
-            ok = CGImageDestinationFinalize(dst);
-            CFRelease(props);
-            CFRelease(quality);
-        }
-        if (dst) CFRelease(dst);
-        CGImageRelease(flat);
-        CGContextRelease(g);
-        if (!ok) { CFRelease(data); data = NULL; }
-    }
-    CGColorSpaceRelease(rgb);
-    return data;
-}
-static void keep(attachment *out, CFDataRef jpeg) {
-    out->kind = ATTACH_IMAGE;
-    out->len = (size_t)CFDataGetLength(jpeg);
-    out->data = memcpy(xrealloc(NULL, out->len), CFDataGetBytePtr(jpeg), out->len);
-    CFRelease(jpeg);
-}
-static CFDataRef to_jpeg(CGImageSourceRef src) {
-    CGImageRef small = decode(src, ATTACH_IMAGE_SIDE);
-    if (!small) return NULL;
-    CFDataRef data = encode(small);
-    CGImageRelease(small);
-    return data;
-}
-/* macOS hands over file names with accents split from their letters. */
-static char *composed(const char *name) {
-    char *clean = utf8_clean(name, strlen(name));
-    CFMutableStringRef s = CFStringCreateMutable(NULL, 0);
-    CFStringAppendCString(s, clean, kCFStringEncodingUTF8);
-    CFStringNormalize(s, kCFStringNormalizationFormC);
-    CFIndex max = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
-    char *out = xcalloc(1, (size_t)max);
-    if (CFStringGetCString(s, out, max, kCFStringEncodingUTF8)) free(clean);
-    else { free(out); out = clean; }
-    CFRelease(s);
-    return out;
-}
 
 static char *slurp(const char *path, size_t *len, char *why) {
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -112,15 +40,12 @@ bool attach_load(const char *path, const void *data, size_t len, bool vision, at
     if (!data) data = owned = slurp(path, &len, why);
     if (!data) goto done;
 
-    CFDataRef raw = CFDataCreateWithBytesNoCopy(NULL, data, (CFIndex)len, kCFAllocatorNull);
-    CGImageSourceRef src = CGImageSourceCreateWithData(raw, NULL);
-    /* PDFs are recognised by ImageIO too, but one page as a picture would mislead. */
-    if (src && CGImageSourceGetCount(src) > 0 && !(len > 4 && !memcmp(data, "%PDF", 4))) {
-        CFDataRef jpeg;
+    /* PDFs may be recognised as images too, but one page as a picture would mislead. */
+    if (!(len > 4 && !memcmp(data, "%PDF", 4)) && sys_is_image(data, len)) {
         if (!vision) snprintf(why, sizeof why, "the loaded model cannot see images");
-        else if (!(jpeg = to_jpeg(src))) snprintf(why, sizeof why, "image not readable");
+        else if (!(out->data = sys_jpeg(data, len, ATTACH_IMAGE_SIDE, &out->len))) snprintf(why, sizeof why, "image not readable");
         else {
-            keep(out, jpeg);
+            out->kind = ATTACH_IMAGE;
             ok = true;
         }
     } else {
@@ -136,12 +61,10 @@ bool attach_load(const char *path, const void *data, size_t len, bool vision, at
             ok = true;
         }
     }
-    if (src) CFRelease(src);
-    CFRelease(raw);
 done:
     free(owned);
     if (ok) {
-        out->name = composed(base);
+        out->name = sys_composed(utf8_clean(base, strlen(base)));
         for (char *c = out->name; *c; c++) if (*c == '\n' || *c == '\r' || *c == '`') *c = ' ';
     } else snprintf(err, ERR_MAX, "%s: %s", base, why);
     return ok;

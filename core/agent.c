@@ -713,8 +713,9 @@ static void stop_saving(agent *a) {
 }
 static void picture(const char *name, const char *base64, attachment *out) {
     buf b = {0};
-    if (base64 && buf_unbase64(&b, base64) && b.len) *out = (attachment){.kind = ATTACH_IMAGE, .name = xstrdup(name), .len = b.len, .data = buf_take(&b)};
-    else buf_free(&b);
+    if (!base64 || !buf_unbase64(&b, base64) || !b.len) { buf_free(&b); return; }
+    size_t len = b.len;                        /* buf_take empties it */
+    *out = (attachment){.kind = ATTACH_IMAGE, .name = xstrdup(name), .len = len, .data = buf_take(&b)};
 }
 static void replay(agent *a, const json *j) {
     int id = (int)json_num(json_get(j, "id"), 0);

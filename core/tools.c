@@ -1,4 +1,5 @@
 #include "tools.h"
+#include "system.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -6,7 +7,6 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,7 +96,7 @@ static bool resolve(const char *root, const char *path, bool create, char out[PA
 
 static bool load(const char *file, buf *b, char err[ERR_MAX]) {
     /* The path is already resolved: a symlink here means it was swapped. */
-    int fd = open(file, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY);
+    int fd = sys_open(file, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
     struct stat st;
     bool ok = false;
     if (fd < 0 || fstat(fd, &st)) snprintf(err, ERR_MAX, "%s", strerror(errno));
@@ -122,7 +122,7 @@ static bool save(const char *file, const char *s, size_t n, char err[ERR_MAX]) {
         if (mkdir(dir, 0755) && errno != EEXIST) { snprintf(err, ERR_MAX, "%s", strerror(errno)); return false; }
         *p = '/';
     }
-    int fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY, 0644);
+    int fd = sys_open(file, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0644);
     if (fd < 0) { snprintf(err, ERR_MAX, "%s", strerror(errno)); return false; }
     size_t done = 0;
     while (done < n) {
@@ -211,8 +211,7 @@ pid_t tool_spawn(const char *cwd, char *const argv[], char *const env[], int in,
     posix_spawnattr_setsigmask(&at, &none);
     posix_spawnattr_setsigdefault(&at, &defaults);
     posix_spawnattr_setpgroup(&at, 0);
-    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT);
-    int e = posix_spawn(&pid, argv[0], &fa, &at, argv, env);
+    int e = sys_spawn(&pid, argv[0], &fa, &at, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF, argv, env);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
     if (!e) return pid;
@@ -267,7 +266,7 @@ extern char **environ;
 static char *path_value;
 static void find_path(void) {
     const char *shell = getenv("SHELL"), *mark = "__ds4_path__", *why, *cur = getenv("PATH");
-    char *argv[] = {(char *)(shell && *shell == '/' ? shell : "/bin/zsh"), "-ilc", "printf '__ds4_path__%s__ds4_path__' \"$PATH\"", NULL};
+    char *argv[] = {(char *)(shell && *shell == '/' ? shell : !access("/bin/zsh", X_OK) ? "/bin/zsh" : "/bin/bash"), "-ilc", "printf '__ds4_path__%s__ds4_path__' \"$PATH\"", NULL};
     buf out = {0};
     tool_process("/", argv, environ, 5000, NULL, &out, &why);
     char *a = out.p ? strstr(out.p, mark) : NULL, *z = a ? strstr(a + strlen(mark), mark) : NULL;

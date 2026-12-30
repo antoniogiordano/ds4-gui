@@ -1,8 +1,8 @@
 # Builds the solids of a script without Blender: build.py SCRIPT FORMATS
 # The script was written by a model, so it runs in a second process, locked in a
-# macOS sandbox, that can only leave its files in a temporary folder. This one
+# sandbox (of macOS, or bubblewrap on Linux), that can only leave its files in a temporary folder. This one
 # checks them and puts them next to the script.
-import ctypes, io, json, math, os, stat, subprocess, sys, tempfile, traceback
+import ctypes, io, json, math, os, shutil, stat, subprocess, sys, tempfile, traceback
 
 KINDS = ("stl", "glb", "obj", "mtl")
 FILE_MAX = 200 << 20
@@ -290,6 +290,14 @@ JAIL = """(version 1)(allow default)(deny network*)(deny appleevent-send)(deny l
 (allow file-read-data (subpath (param "ROOT")) (subpath (param "OUT")) (literal (param "SELF")) %s)
 (deny file-write*)(allow file-write* (subpath (param "OUT")) (literal "/dev/null"))"""
 
+def linux_jail(params, reads):                  # everything read only, the home and /tmp hidden, no network
+    bwrap = shutil.which("bwrap")
+    if not bwrap: raise Stop("3D Modeling needs bubblewrap. Tell the user to install the package called bubblewrap")
+    argv = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", params["HOME"]]
+    for p in sorted(set(reads) | {params["ROOT"], params["SELF"]}): argv += ["--ro-bind", p, p]
+    return argv + ["--bind", params["OUT"], params["OUT"], "--chdir", params["OUT"]]
+
+LINUX = sys.platform == "linux"
 libc = ctypes.CDLL(None, use_errno=True)
 MARK = b"ds4-gui.saved"                         # the same mark core/tools.c leaves, so both know each other's files
 def stamp(path):
@@ -298,6 +306,9 @@ def stamp(path):
 def ours(path):
     if not os.path.lexists(path): return True
     was = ctypes.create_string_buffer(64)
+    if LINUX:
+        try: return os.getxattr(path, b"user." + MARK, follow_symlinks=False) == stamp(path)
+        except OSError: return False
     n = libc.getxattr(os.fsencode(path), MARK, was, ctypes.c_size_t(63), ctypes.c_uint32(0), 1)
     return n > 0 and was.value == stamp(path)
 def save(path, data):
@@ -306,6 +317,10 @@ def save(path, data):
     os.chmod(tmp, 0o644)
     os.replace(tmp, path)
     m = stamp(path)
+    if LINUX:
+        try: os.setxattr(path, b"user." + MARK, m, follow_symlinks=False)
+        except OSError: pass                    # a disk without them: the file counts as the user's
+        return
     libc.setxattr(os.fsencode(path), MARK, m, ctypes.c_size_t(len(m)), ctypes.c_uint32(0), 1)
 def slurp(path):                                # what the script left may be a link to somewhere else
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -338,9 +353,10 @@ def main(path, wanted):
             where = importlib.util.find_spec(name).origin
             reads.append(os.path.dirname(os.path.realpath(where)))
         params = dict(PYTHON=python, REAL=os.path.realpath(python), HOME=os.path.realpath(os.path.expanduser("~")), ROOT=root, OUT=out, SELF=me)
+        jail = linux_jail(params, reads + [sys.prefix, sys.base_prefix]) if LINUX else None
         params.update({f"R{i}": p for i, p in enumerate(reads)})
         rules = JAIL % " ".join(f'(subpath (param "R{i}"))' for i in range(len(reads)))
-        argv = ["/usr/bin/sandbox-exec"] + [x for k, v in params.items() for x in ("-D", f"{k}={v}")] + ["-p", rules, python, "-I", "-B", me, "--inside", script, ",".join(formats), out]
+        argv = (jail or ["/usr/bin/sandbox-exec"] + [x for k, v in params.items() for x in ("-D", f"{k}={v}")] + ["-p", rules]) + [python, "-I", "-B", me, "--inside", script, ",".join(formats), out]
         try: r = subprocess.run(argv, cwd=out, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TIMEOUT,
                                 env=dict(PATH="/usr/bin:/bin", HOME=params["HOME"], TMPDIR=out, LANG="en_US.UTF-8", OPENBLAS_NUM_THREADS="1"))
         except subprocess.TimeoutExpired: raise Stop(f"The script did not finish in {TIMEOUT} seconds.") from None

@@ -1,4 +1,5 @@
 #include "http.h"
+#include "system.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,13 +25,13 @@ static int ready(int fd, short what, int idle_ms, atomic_bool *stop, char *err) 
 
 int http_request(int port, const char *method, const char *path, const char *body, int idle_ms,
                  atomic_bool *stop, http_sink sink, void *ctx, char err[ERR_MAX]) {
-    int result = HTTP_ERROR, status = 0, on = 1;
+    int result = HTTP_ERROR, status = 0;
     buf out = {0}, head = {0};
     size_t body_len = body ? strlen(body) : 0;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { snprintf(err, ERR_MAX, "%s", strerror(errno)); return HTTP_ERROR; }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    sys_no_sigpipe(fd);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     if (connect(fd, (struct sockaddr *)&a, sizeof a)) {
         snprintf(err, ERR_MAX, "ds4-server not reachable on port %d", port);

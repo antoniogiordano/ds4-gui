@@ -39,6 +39,7 @@ TOOLS = [
 ]
 
 def places():
+    if sys.platform != "darwin": raise Stop("The Blender harness works only on macOS for now: use 3D Modeling")
     apps = [os.environ.get("BLENDER", ""), "/Applications/Blender.app/Contents/MacOS/Blender", HOME + "/Applications/Blender.app/Contents/MacOS/Blender"]
     blender = next((os.path.realpath(a) for a in apps if a and os.access(a, os.X_OK)), None)
     if not blender: raise Stop("Blender is not in Applications. Install it from https://www.blender.org")

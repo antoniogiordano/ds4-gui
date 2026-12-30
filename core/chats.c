@@ -1,4 +1,5 @@
 #include "chats.h"
+#include "system.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -6,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,7 +52,7 @@ size_t chats_list(const char *dir, chat_info **out) {
         chat_info one = {0};
         if (f && !fstat(fileno(f), &st) && S_ISREG(st.st_mode) && getline(&line, &cap, f) > 0 && parse_head(line, &one)) {
             one.file = xstrdup(path);
-            one.when = (double)st.st_mtimespec.tv_sec + (double)st.st_mtimespec.tv_nsec / 1e9;
+            one.when = (double)st.st_mtim.tv_sec + (double)st.st_mtim.tv_nsec / 1e9;
             c = xrealloc(c, (n + 1) * sizeof *c);
             c[n++] = one;
         }
@@ -82,9 +84,11 @@ int chat_create(const char *dir, const char *folder, const char *title, const ch
     char day[32], path[PATH_MAX];
     time_t now = time(NULL);
     struct tm t;
+    unsigned any = 0;
     localtime_r(&now, &t);
+    if (getentropy(&any, sizeof any)) any = (unsigned)getpid();
     strftime(day, sizeof day, "%Y%m%d-%H%M%S", &t);
-    int n = snprintf(path, sizeof path, "%s/%s-%08x" SUFFIX, dir, day, arc4random()), fd = -1;
+    int n = snprintf(path, sizeof path, "%s/%s-%08x" SUFFIX, dir, day, any), fd = -1;
     if (n >= (int)sizeof path) errno = ENAMETOOLONG;
     else if (make_dirs(dir)) fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) { snprintf(err, ERR_MAX, "%s", strerror(errno)); return -1; }

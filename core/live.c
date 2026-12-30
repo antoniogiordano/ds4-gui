@@ -1,45 +1,20 @@
 #include "live.h"
 #include "http.h"
-#include <CoreFoundation/CoreFoundation.h>
-#include <IOKit/IOKitLib.h>
-#include <libproc.h>
-#include <mach/mach_time.h>
+#include "system.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
 
-static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
-
-static int gpu_load(void) {
-    int load = -1;
-    io_iterator_t it = 0;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it)) return -1;
-    for (io_object_t o; (o = IOIteratorNext(it)); IOObjectRelease(o)) {
-        CFDictionaryRef d = IORegistryEntryCreateCFProperty(o, CFSTR("PerformanceStatistics"), NULL, 0);
-        if (d && CFGetTypeID(d) == CFDictionaryGetTypeID()) {
-            CFNumberRef n = CFDictionaryGetValue(d, CFSTR("Device Utilization %"));
-            int v;
-            if (n && CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue(n, kCFNumberIntType, &v) && v > load) load = v;
-        }
-        if (d) CFRelease(d);
-    }
-    IOObjectRelease(it);
-    return load;
-}
 static void process_load(live_info *l, int pid) {
-    struct rusage_info_v2 r;
-    double t = now();
-    if (pid <= 0 || proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r)) { l->pid = 0; l->cpu = l->memory = l->disk = -1; return; }
-    mach_timebase_info_data_t tb;
-    mach_timebase_info(&tb);
-    uint64_t cpu = (r.ri_user_time + r.ri_system_time) * tb.numer / tb.denom, disk = r.ri_diskio_bytesread;
-    bool same = l->pid == pid && t > l->when && cpu >= l->cpu_time && disk >= l->disk_read;
-    l->cpu = same ? (double)(cpu - l->cpu_time) / 1e7 / (t - l->when) : -1;
-    l->disk = same ? (double)(disk - l->disk_read) / (t - l->when) : -1;
-    l->memory = (double)r.ri_phys_footprint;
-    l->pid = pid; l->cpu_time = cpu; l->disk_read = disk; l->when = t;
+    sys_use u;
+    double t = sys_time();
+    if (!sys_usage(pid, &u)) { l->pid = 0; l->cpu = l->memory = l->disk = -1; return; }
+    bool same = l->pid == pid && t > l->when && u.cpu >= l->cpu_time && u.disk >= l->disk_read;
+    l->cpu = same ? (double)(u.cpu - l->cpu_time) / 1e7 / (t - l->when) : -1;
+    l->disk = same ? (double)(u.disk - l->disk_read) / (t - l->when) : -1;
+    l->memory = u.memory;
+    l->pid = pid; l->cpu_time = u.cpu; l->disk_read = u.disk; l->when = t;
 }
 
 static bool collect(void *ctx, int status, const char *data, size_t n) {
@@ -79,7 +54,7 @@ void live_sample(live_info *l, int port) {
     }
     json_free(j);
     buf_free(&b);
-    l->gpu = gpu_load();
+    l->gpu = sys_gpu_load();
     process_load(l, pid);
 }
 
