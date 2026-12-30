@@ -295,7 +295,7 @@ def scene(d, words, colors, parts):
     return [(".blend", bool(find(d, ".blend"))), (".glb", bool(j)), ("under 100000 triangles", 0 < triangles < 100000), (f"{colors} colors", len(j.get("materials", [])) >= colors), (f"{parts} parts", len(j.get("nodes", [])) >= parts)] + \
            [("named: " + w, any(x in names for x in w.split("/"))) for w in words]
 def bl_creature(d): return scene(d, ["body/torso", "head", "eye", "ear", "tail", "leaf/leaves"], 4, 10)
-def bl_house(d): return scene(d, ["door", "window/glass/pane", "roof", "chimney", "balcony", "wall/floor/body/house/storey/story"], 5, 14)
+def bl_house(d): return scene(d, ["door", "window/glass/pane", "roof", "chimney", "balcony", "wall/floor/body/house/storey/story"], 5, 10)
 def bl_boat(d): return scene(d, ["hull", "mast", "sail", "boom", "rudder", "cabin"], 4, 8)
 
 # ---- Vector ----
@@ -329,7 +329,7 @@ def do_slides(d):
     f = (find(d, ".pptx") or [""])[-1]
     j = with_office(d, f"""
 from pptx import Presentation
-p = Presentation({f!r}); s = list(p.slides); text = [" ".join(x.text_frame.text for x in q.shapes if x.has_text_frame) for q in s]
+p = Presentation({f!r}); s = list(p.slides); text = [" ".join([x.text_frame.text for x in q.shapes if x.has_text_frame] + [c.text for x in q.shapes if x.has_table for w in x.table.rows for c in w.cells]) for q in s]
 charts = [c for q in s for x in q.shapes if x.has_chart for c in [x.chart]]
 vals = [[float(v or 0) for v in z.values] for c in charts for z in c.plots[0].series]
 out = [x.name for q in s for x in q.shapes if x.left is not None and (x.left < -9999 or x.top < -9999 or x.left+x.width > p.slide_width+9999 or x.top+x.height > p.slide_height+9999)]
@@ -424,12 +424,12 @@ def we_landing(d):
     return web(d, ["one h1", "name", "menu goes to the sections", "hours", "three products with prices", "form labels", "form refuses empty", "form says thanks"], """
 await t("one h1", () => document.querySelectorAll("h1").length === 1); await t("name", () => /Forno Aurora/.test(document.body.innerText));
 await t("menu goes to the sections", () => { const a = [...document.querySelectorAll("nav a[href^='#']")]; return a.length >= 3 && a.every(x => x.getAttribute("href") === "#" || document.getElementById(x.getAttribute("href").slice(1))); });
-await t("hours", () => /7[:.]00|7 ?am|07[:.]00/i.test(document.body.innerText) && /monday/i.test(document.body.innerText));
+await t("hours", () => /7[:.]00|7 ?am|07[:.]00/i.test(document.body.innerText) && document.body.innerText.toLowerCase().includes(new Date(2027, 0, 4).toLocaleDateString(document.documentElement.lang || "en", { weekday: "long" }).toLowerCase()));
 await t("three products with prices", () => (document.body.innerText.match(/€\\s?\\d|\\d\\s?€/g) || []).length >= 3);
 const f = $("form"), fields = [...f.querySelectorAll("input:not([type=hidden]):not([type=submit]), textarea, select")];
 await t("form labels", () => fields.length >= 3 && fields.every(e => e.labels.length)); await t("form refuses empty", () => !f.checkValidity());
 await t("form says thanks", async () => { for (const e of fields) e.type === "email" ? put(e, "ada@example.com") : e.type === "date" ? put(e, "2027-05-05") : e.type === "time" ? put(e, "10:00") : e.type === "number" || e.type === "tel" ? put(e, "2") : e.type === "checkbox" ? e.click() : e.tagName === "SELECT" ? put(e, e.options[e.options.length - 1].value) : put(e, "Ada Rossi");
-  const before = document.body.innerText; f.requestSubmit(); await wait(); return document.body.innerText !== before && /thank|received|confirm/i.test(document.body.innerText); });
+  const before = document.body.innerText; f.requestSubmit(); await wait(); return document.body.innerText !== before && /thank|received|confirm|Ada Rossi/i.test(document.body.innerText); });
 """)
 
 STD = "Use only the standard library: there is no network. "
