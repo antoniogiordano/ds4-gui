@@ -26,7 +26,7 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
-typedef struct { const char *text, *think, *tool, *args; enum { FULL, HANG, CUT, REFUSE, FULLCTX, BADCALL } how; int used; } reply;
+typedef struct { const char *text, *think, *tool, *args; enum { FULL, HANG, CUT, REFUSE, FULLCTX, BADCALL, BLIND } how; int used; } reply;
 static struct {
     pthread_mutex_t lock;
     int fd, port, count, seen, dropped;
@@ -75,6 +75,7 @@ static void *serve(void *arg) {
         pthread_mutex_unlock(&fake.lock);
         buf_free(&b);
         if (r.how == REFUSE) put(fd, "HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":{\"message\":\"too long\",\"code\":\"context_length_exceeded\"}}");
+        else if (r.how == BLIND) put(fd, "HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":{\"message\":\"vision encoder produced a non-finite value\"}}");
         else {
             put(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
             if (r.think) event(fd, "{\"choices\":[{\"delta\":{\"reasoning_content\":", r.think, "}}]}");
@@ -795,6 +796,44 @@ static bool jpeg_wide(const attachment *a) {   /* twice as wide as tall */
 }
 /* An SVG comes back as a picture, with what is wrong in it. */
 #define SVG "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 200 100\">"
+static int count_of(const char *s, const char *what) { int n = 0; for (; (s = strstr(s, what)); s++) n++; return n; }
+/* A picture that the server cannot read is left out, and the work goes on. */
+#define IMAGE_PART "\"image_url\":{"
+static void blind(void) {
+    CHECK(shell("printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -d > dot.png"));
+    char p[1200], store[1200];
+    attachment one[1];
+    snprintf(p, sizeof p, "%s/dot.png", dir);
+    snprintf(store, sizeof store, "%s/blind", dir);
+    agent *a = begin((reply[]){{.text = "seen"}, {.how = BLIND}, {.text = "fine"}, {.how = BLIND}, {.text = "still here"}, {.text = "reopened"}, {.how = BLIND}}, 7);
+    agent_save_in(a, store);
+    agent_set_options(a, &(agent_options){.vision = true});
+    CHECK(attach_load(p, NULL, 0, true, &one[0], err));
+    ui.idle = false;
+    CHECK(agent_send(a, "first", one, 1, err));
+    UNTIL(ui.idle);
+    CHECK(attach_load(p, NULL, 0, true, &one[0], err));
+    ui.idle = false;
+    CHECK(agent_send(a, "second", one, 1, err));
+    UNTIL(ui.idle);
+    CHECK(fake.seen == 3 && ui.kind != ITEM_ERROR && strstr(ui.last, "could not be read") && strstr(ui.last, "non-finite"));
+    CHECK(count_of(fake.requests[1], IMAGE_PART) == 2 && count_of(fake.requests[2], IMAGE_PART) == 1 && strstr(fake.requests[2], "could not read it") && strstr(fake.requests[2], "second"));
+    SEND(a, "third");
+    UNTIL(ui.idle);
+    CHECK(fake.seen == 5 && !count_of(fake.requests[4], IMAGE_PART) && strstr(fake.requests[4], "first") && strstr(fake.requests[4], "third"));
+    char *file = xstrdup(agent_file(a));
+    agent_free(a);
+    CHECK((a = agent_open(file, fake.port, on_ui, NULL, err)));   /* it stays out when the chat is opened again */
+    SEND(a, "fourth");
+    UNTIL(ui.idle);
+    CHECK(!count_of(fake.requests[5], IMAGE_PART) && count_of(fake.requests[5], "could not read it") == 2 && strstr(fake.requests[5], "still here"));
+    SEND(a, "fifth");                          /* no picture left to leave out: an error like any other */
+    UNTIL(ui.idle);
+    CHECK(fake.seen == 7 && ui.kind == ITEM_ERROR && strstr(ui.last, "non-finite"));
+    agent_free(a);
+    free(file);
+    CHECK(shell("rm -rf blind dot.png"));
+}
 static void drawings(void) {
     if (!shell("command -v uv > /dev/null")) { printf("   (not tried: uv is not installed)\n"); return; }
     use("vector-drawing");
@@ -809,6 +848,13 @@ static void drawings(void) {
     attach_free(&seen);
     CHECK(tool_ok("look", "{\"path\":\"sun.svg\",\"part\":\"20,20,60,60\"}", "Only the part 20,20,60,60.") && tool_ok("look", "{\"path\":\"sun.svg\",\"part\":[20,20,60,60]}", "Only the part")
           && !tool_ok("look", "{\"path\":\"sun.svg\",\"part\":\"300,0,9,9\"}", "outside the drawing") && !tool_ok("look", "{\"path\":\"sun.svg\",\"part\":\"left\"}", "x,y,width,height"));
+    agent *a = begin((reply[]){{.tool = "look", .args = "{\"path\":\"sun.svg\"}"}, {.how = BLIND}, {.text = "end"}}, 3);
+    CHECK(agent_set_harness(a, "vector-drawing", err));
+    agent_set_options(a, &(agent_options){.vision = true});
+    SEND(a, "draw");
+    UNTIL(ui.idle);
+    CHECK(fake.seen == 3 && count_of(fake.requests[1], IMAGE_PART) == 1 && !count_of(fake.requests[2], IMAGE_PART) && strstr(fake.requests[2], "viewBox 0 0 200 100"));
+    agent_free(a);
     script("logo.svg", SVG "<circle cx=\"50\" cy=\"50\" r=\"30\" fill=\"#fff\"/><rect width=\"9\" height=\"9\" fill=\"url(#sky)\"/><use xlink:href=\"#leaf\"/></svg>");
     CHECK(tool_ok("look", "{\"path\":\"logo.svg\"}", "shown here on gray") && tool_ok("look", "{\"path\":\"logo.svg\"}", "<rect> uses \"#sky\", which does not exist") && tool_ok("look", "{\"path\":\"logo.svg\"}", "\"#leaf\""));
     script("none.svg", SVG "<g id=\"a\"/><g id=\"a\"/><script>x</script></svg>");
@@ -1254,7 +1300,7 @@ int main(void) {
     pthread_t t;
     pthread_create(&t, NULL, serve, NULL);
 #define RUN(f) do { f(); puts("ok " #f); } while (0)
-    RUN(parsing); RUN(watching); RUN(tools); RUN(harnesses); RUN(solids); RUN(drawings); RUN(pages); RUN(documents); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(asking); RUN(saving); RUN(files);
+    RUN(parsing); RUN(watching); RUN(tools); RUN(harnesses); RUN(solids); RUN(drawings); RUN(pages); RUN(documents); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(blind); RUN(asking); RUN(saving); RUN(files);
     harness_free(mode);
     char cmd[1100];
     snprintf(cmd, sizeof cmd, "rm -r %s", dir);

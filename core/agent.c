@@ -33,7 +33,7 @@ typedef struct {
     char finish[32], err[ERR_MAX];
     int tokens, prompt_tokens;
     bool quiet;                                /* a summary: nothing on screen */
-    bool too_long, no_think;
+    bool too_long, no_think, unseen;           /* unseen: the server could not read a picture */
     enum { NO_LOOP, LOOP_THINK, LOOP_ANSWER } loop;
     int nudges;
     size_t watch;                              /* reasoning before this was checked */
@@ -314,11 +314,39 @@ static int ask_once(agent *a, turn *t) {
         const char *code = json_str(json_get(json_get(j, "error"), "code"));
         t->too_long = code && !strcmp(code, "context_length_exceeded");
         const char *m = json_str(json_get(json_get(j, "error"), "message"));
+        t->unseen = !t->too_long && m && (strstr(m, "vision") || strstr(m, "image"));
         snprintf(t->err, ERR_MAX, "ds4-server %d: %.300s", r, m ? m : buf_str(&t->body));
         json_free(j);
     } else if (!*t->err && !*t->finish) /* the reply ends with the connection, so a cut one looks complete */
         snprintf(t->err, ERR_MAX, "ds4-server cut the reply short");
     return *t->err ? HTTP_ERROR : 200;
+}
+
+/* A picture that the server cannot read would make every later request fail, as
+ * all of them carry it. Which one is not said: leave out those of the newest
+ * message that has any. False when there are none. */
+#define IMAGE_START "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,"
+#define IMAGE_END "\"}},"
+static bool leave_out(agent *a) {
+    size_t i = a->nmessages, n = a->nmessages;
+    while (i && !strstr(a->messages[i - 1], IMAGE_START)) i--;  /* text has its quotes escaped: never a match */
+    if (!i--) return false;
+    char **tail = xcalloc(n - i, sizeof *tail);
+    for (size_t k = i; k < n; k++) tail[k - i] = xstrdup(a->messages[k]);
+    buf b = {0};
+    const char *s = tail[0];
+    for (const char *at, *end; (at = strstr(s, IMAGE_START)) && (end = strstr(at, IMAGE_END)); s = end + strlen(IMAGE_END)) {
+        buf_add(&b, s, (size_t)(at - s));
+        buf_puts(&b, "{\"type\":\"text\",\"text\":\"[A picture was here, but the server could not read it, so you have not seen it. "
+                     "Go by the rest, and say so if it matters. Another picture may work.]\"},");
+    }
+    buf_puts(&b, s);
+    free(tail[0]);
+    tail[0] = buf_take(&b);
+    truncate_to(a, i);
+    for (size_t k = i; k < n; k++) push(a, tail[k - i]);
+    free(tail);
+    return true;
 }
 
 /* When the reasoning goes round in circles, take it back to the first copy, let
@@ -327,6 +355,15 @@ static int ask_once(agent *a, turn *t) {
 static int ask(agent *a, turn *t) {
     for (;;) {
         int r = ask_once(a, t);
+        if (r == HTTP_ERROR && t->unseen && !atomic_load(&a->stop) && leave_out(a)) {
+            char note[ERR_MAX + 80];
+            snprintf(note, sizeof note, "A picture could not be read, so the model goes on without it. (%s)", t->err);
+            say(a, ITEM_NOTE, note);
+            t->unseen = false;
+            *t->err = 0;
+            buf_free(&t->body);
+            continue;
+        }
         if (r != 200 || t->loop != LOOP_THINK || t->quiet) return r;
         t->loop = NO_LOOP;
         t->line.len = 0;
@@ -441,9 +478,9 @@ static bool must_ask(agent *a, const char *name, const json *args) {
 }
 
 static void add_image(buf *b, const attachment *f) {
-    buf_puts(b, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,");
+    buf_puts(b, IMAGE_START);
     buf_base64(b, f->data, f->len);
-    buf_puts(b, "\"}},");
+    buf_puts(b, IMAGE_END);
 }
 
 /* Every call gets a result, even after Stop: the history must stay valid.
