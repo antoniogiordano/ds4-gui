@@ -1,0 +1,9 @@
+{
+  "name": "Web Page",
+  "extends": "files",
+  "icon": "globe",
+  "welcome": "What page shall we make?\nDescribe a page or a small tool that runs in the browser, or drop a sketch here.",
+  "mcp": [
+    { "command": "bash \"$HARNESS/server.sh\"", "tools": ["look"], "approval": "never" }
+  ]
+}

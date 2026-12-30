@@ -93,6 +93,10 @@ test-gtk: build/test-gtk
 build/test-gtk: test/gtk_test.c $(UI) ui/linux/ui.h $(wildcard core/*.c) $(HEAD) | build
 	$(CC) $(CFLAGS) -O1 -fsanitize=address,undefined $(UIFLAGS) test/gtk_test.c ui/linux/rows.c ui/linux/harnesses.c $(wildcard core/*.c) $(UILIBS) $(CORELIBS) -o $@
 
+# Runs one task without a window, for bench/ (see bench/README.md).
+build/bench-run: bench/run.c $(CORE)
+	$(CC) $(CFLAGS) $^ $(CORELIBS) -o $@
+
 clean:
 	rm -rf build $(APP)
 .PHONY: all install test test-asan test-tsan test-ui test-gtk clean

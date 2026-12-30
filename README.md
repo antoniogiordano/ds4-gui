@@ -12,7 +12,7 @@ ds4 on its own and it is never changed; this repository holds none of its source
 - `patch/`: three small changes to ds4-server: `inject` (we begin the reasoning), `GET /v1/status` (what it is doing) and
   clearer errors for tool calls it cannot read.
 - `test/`: tests with a fake ds4-server, no model needed.
-- `harnesses/`: what the agent is for: Files, Code, Python, 3D Modeling, Blender. `docs/harnesses.md` explains how to change them and make your own.
+- `harnesses/`: what the agent is for: Files, Code, Python, 3D Modeling, Blender, Documents, Vector Drawing, Web Page. `docs/harnesses.md` explains how to change them and make your own.
 
 ## Install on a Mac
 
@@ -56,8 +56,9 @@ The app is signed only for the Mac that built it: on another Mac, build it there
 
 Some harnesses need more. The others work as they are:
 
-- **Python**, **3D Modeling** and **Vector Drawing** need [uv](https://docs.astral.sh/uv/). The first 3D model and the first drawing each
-  download two Python packages, about 6 MB.
+- **Python**, **3D Modeling**, **Vector Drawing**, **Documents** and **Web Page** need [uv](https://docs.astral.sh/uv/). The first time, all but
+  Python download the Python packages they use.
+- **Documents** and **Web Page** also need Chrome or Chromium in Applications, to make the pictures. Documents works only on macOS for now.
 - **Blender** needs uv, [Blender](https://www.blender.org) in Applications (tried with 5.2), and once:
 
       uvx mcp-for-blender install-addon
@@ -153,7 +154,9 @@ The ones of the app, each made from the one above it:
     │  ├─ Python          + tests
     │  └─ 3D Modeling     + solids from a script, no Blender needed
     │     └─ Blender      + Blender: pictures, .blend files
-    └─ Vector Drawing     + sees the SVG files it draws
+    ├─ Documents          + PowerPoint, Word and Excel files, and sees them
+    ├─ Vector Drawing     + sees the SVG files it draws
+    └─ Web Page           + sees the page and tries it
 
 - **Files**: `list`, `read`, `write` and `edit`, only inside the project folder, and `ask`, a question for you with options to pick, one or
   more, and always room for your own answer. "You Decide" leaves the choice to the model. It cannot run anything. Pictures and
@@ -163,6 +166,13 @@ The ones of the app, each made from the one above it:
   sees. Adds `look`: the drawing as a picture, whole or a part enlarged, with what is wrong in the file, like a color that is used
   but not defined. With `reference` it puts the last picture you attached, or an image of the project, next to the drawing.
   Drawings cannot load other files or addresses. It needs a model that sees pictures.
+- **Documents**: `.pptx`, `.docx` and `.xlsx` files. The model writes a Python script with python-pptx, python-docx or openpyxl. Adds:
+  - `make`: runs the script and saves the documents next to it, with what looks wrong, like a shape past the edge, a text too long
+    for its box or a figure written as text. A document that you made or changed is never replaced;
+  - `look`: slides, pages or sheets as a picture. It comes from Quick Look, which is not Office: it does not calculate formulas,
+    does not show the charts of a sheet, and may break pages elsewhere. Open the file before sending it.
+- **Web Page**: pages and small tools in one `.html` file, with nothing loaded from the network. Adds `look`: the page as a picture, wide
+  or as on a phone, with the errors of the console. It can run JavaScript first, to press a button and see what happens.
 - **Python**: uses `uv`, and adds `test`, which runs pytest.
 - **3D Modeling**: the model is described by a Python script (millimeters). If you do not say what it is for, it asks, because that
   decides the files and how it is built: `.stl` to print (one closed solid, no colors), `.glb` for web, games and renders, `.obj` (with its
@@ -183,7 +193,7 @@ pictures come back through MCP too, so the model sees them. The other tools of m
 It opens a window that you can watch, apart from a Blender of yours, which can stay open. Every `model` and `look` rebuilds the scene
 from the script: changes made by hand in that window are lost. To work by hand, open the saved `.blend` in your own Blender.
 
-The scripts of `build`, Blender and mcp-for-blender run in a macOS sandbox. Scripts and Blender can read the project but no other
+The scripts of `build` and of Documents, Blender and mcp-for-blender run in a macOS sandbox. Scripts and Blender can read the project but no other
 personal file in your home, write only to a temporary folder, and cannot use the network or start programs. mcp-for-blender can only
 reach that Blender: its telemetry, downloads and paid cloud tools are cut off. On Linux the sandbox of `build` hides your home and
 `/tmp`, except the project, has no network, and what a script starts stays inside it. The ready-made functions (`box`, `lathe`, `tube`,
@@ -217,7 +227,10 @@ points to the downloaded model; the app never changes it.
 
 On Linux without a screen: `xvfb-run -a make -k test`.
 
-They use a fake ds4-server, so no model is needed. The ones for 3D Modeling need uv, those for Blender also Blender and its MCP server.
+They use a fake ds4-server, so no model is needed. The ones for 3D Modeling need uv, those for Blender also Blender and its MCP server,
+those for Documents and Web Page uv and Chrome.
+
+To compare real models, `bench/` gives them 24 tasks, three for each harness: [bench/README.md](bench/README.md).
 
 ## Proposals
 

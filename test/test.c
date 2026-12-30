@@ -576,7 +576,8 @@ static void harnesses(void) {
     /* The ones of the app, and one that extends another. */
     harness_entry *e;
     size_t n = harness_list(&e);
-    CHECK(n == 6 && !strcmp(e[0].id, "files") && !strcmp(e[1].id, "code") && !strcmp(e[2].id, "3d-modeling") && !strcmp(e[3].id, "blender") && !strcmp(e[4].id, "python") && !strcmp(e[5].id, "vector-drawing"));
+    CHECK(n == 8 && !strcmp(e[0].id, "files") && !strcmp(e[1].id, "code") && !strcmp(e[2].id, "3d-modeling") && !strcmp(e[3].id, "blender") && !strcmp(e[4].id, "python") && !strcmp(e[5].id, "documents")
+        && !strcmp(e[6].id, "vector-drawing") && !strcmp(e[7].id, "web-page"));
     CHECK(!e[0].depth && e[1].depth == 1 && e[2].depth == 2 && e[3].depth == 3 && e[4].depth == 2 && e[5].depth == 1);
     for (size_t i = 0; i < n; i++) CHECK(!e[i].problem && e[i].shipped);
     harness_list_free(e, n);
@@ -584,6 +585,10 @@ static void harnesses(void) {
     CHECK(there("ask list read write edit") && !*mode->inherited);
     use("vector-drawing");
     CHECK(there("ask list read write edit look") && strstr(mode->prompt, "one SVG file"));
+    use("web-page");
+    CHECK(there("ask list read write edit look") && !harness_find(mode, "look")->ask);
+    use("documents");
+    CHECK(there("ask list read write edit make look") && !harness_find(mode, "make")->ask);
     use("3d-modeling");
     CHECK(there("ask list read write edit bash build") && !harness_find(mode, "build")->ask);
     use("blender");
@@ -626,7 +631,7 @@ static void harnesses(void) {
     CHECK(!harness_save(f, err) && strstr(err, "which extends it"));
     harness_file_free(f);
     n = harness_list(&e);
-    CHECK(n == 8 && e[5].depth == 3 && !strcmp(e[5].id, "my-tests") && e[6].depth == 4 && e[6].mine && !e[6].shipped);
+    CHECK(n == 10 && e[5].depth == 3 && !strcmp(e[5].id, "my-tests") && e[6].depth == 4 && e[6].mine && !e[6].shipped);
     harness_list_free(e, n);
 
     /* The user's own Code takes the place of the app's, also for Python. */
@@ -639,7 +644,7 @@ static void harnesses(void) {
     use("python");
     CHECK(!mode->problem && there("ask list read write edit test") && strstr(mode->inherited, "what you change.\n\nTabs only.") && strstr(mode->prompt, "Tabs only.\n\nThe project"));
     n = harness_list(&e);
-    CHECK(n == 8 && e[1].mine && e[1].shipped && e[1].depth == 1 && e[2].depth == 2);
+    CHECK(n == 10 && e[1].mine && e[1].shipped && e[1].depth == 1 && e[2].depth == 2);
     harness_list_free(e, n);
     CHECK(shell("ls -l own/harnesses/code/harness.json | grep -q '^-rw-------' && rm -r own/harnesses/code"));
 
@@ -681,7 +686,7 @@ static void harnesses(void) {
     by_hand("bad", "{\"name\":\"B\",\"mcp\":[{\"command\":\"x\"}]}"); CHECK(wrong("bad", "at least one tool"));
     by_hand("bad", "{\"name\":\"B\",\"extends\":\"worse\"}"); by_hand("worse", "{\"name\":\"W\",\"extends\":\"bad\"}"); CHECK(wrong("bad", "which extends it"));
     n = harness_list(&e);
-    CHECK(n == 10 && e[8].problem && e[9].problem);
+    CHECK(n == 12 && e[10].problem && e[11].problem);
     harness_list_free(e, n);
     agent *a = begin((reply[]){{.text = "x"}}, 1);
     CHECK(agent_set_harness(a, "bad", err) && !agent_send(a, "hi", NULL, 0, err) && strstr(err, "cannot be used"));
@@ -831,6 +836,61 @@ static void drawings(void) {
     CHECK(tool_ok("look", "{\"path\":\"sun.svg\",\"reference\":\"dot.png\"}", "Left: the reference.") && !tool_ok("look", "{\"path\":\"sun.svg\",\"reference\":\"sun.svg\"}", "must be a picture")
           && !tool_ok("look", "{\"path\":\"sun.svg\",\"reference\":\"attached\"}", "attached no picture") && !tool_ok("look", "{\"path\":\"sun.svg\",\"reference\":\"/etc/hosts\"}", "outside the project"));
     CHECK(shell("rm -f *.svg dot.png"));
+    use("code");
+}
+/* A page comes back as a picture, after trying it, and reaches nothing outside. */
+static void pages(void) {
+#ifdef __APPLE__
+    bool chrome = shell("ls -d '/Applications/Google Chrome.app' /Applications/Chromium.app 2> /dev/null | grep -q .");
+#else
+    bool chrome = shell("command -v google-chrome chromium chromium-browser > /dev/null");
+#endif
+    if (!chrome || !shell("command -v uv > /dev/null")) { printf("   (not tried: Chrome or uv is not installed)\n"); return; }
+    use("web-page");
+    script("page.html", "<!doctype html><title>t</title><button id=\"b\" onclick=\"this.textContent = 'pressed'\">press</button><script>console.error('oh no')</script>");
+    json *args = json_parse("{\"path\":\"page.html\",\"width\":390,\"try\":\"document.querySelector('#b').click(); document.querySelector('#b').textContent\"}");
+    attachment seen;
+    bool good;
+    char *text = tool_run(mode, dir, "look", args, NULL, &good, &seen, NULL);
+    CHECK(good && strstr(text, "page.html at 390 pixels.") && strstr(text, "Value of try: \"pressed\"") && strstr(text, "oh no") && seen.data);
+    free(text);
+    json_free(args);
+    attach_free(&seen);
+    script("away.html", "<!doctype html><link rel=\"stylesheet\" href=\"https://example.com/a.css\"><p>x</p>");
+    CHECK(tool_ok("look", "{\"path\":\"away.html\"}", "Loaded from the network, and it must not be: https://example.com/a.css"));
+    script("hosts.html", "<!doctype html><p>x</p>");
+    CHECK(!tool_says("look", "{\"path\":\"hosts.html\",\"try\":\"await fetch('file:///etc/hosts').then(r => r.text()).catch(() => 'blocked')\"}", "localhost"));
+    CHECK(!tool_ok("look", "{\"path\":\"../page.html\"}", "outside the project") && !tool_ok("look", "{\"path\":\"gone.html\"}", "no such file") && !tool_ok("look", "{\"path\":\"page.html\",\"width\":9}", "from 280 to 2560"));
+    CHECK(shell("rm -f *.html"));
+    use("code");
+}
+/* A script writes the documents in a sandbox, and look shows them. */
+static void documents(void) {
+#ifndef __APPLE__
+    printf("   (not tried: the Documents harness is only for macOS)\n");
+    return;
+#endif
+    if (!shell("ls -d '/Applications/Google Chrome.app' /Applications/Chromium.app 2> /dev/null | grep -q .") || !shell("command -v uv > /dev/null")) { printf("   (not tried: Chrome or uv is not installed)\n"); return; }
+    use("documents");
+    script("data.csv", "a,2\nb,3\n");
+    script("all.py", "import csv\nfrom pptx import Presentation\nfrom pptx.util import Inches\nfrom docx import Document\nfrom openpyxl import Workbook\n"
+        "p = Presentation(); s = p.slides.add_slide(p.slide_layouts[6]); s.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1)).text_frame.text = 'Hello'\n"
+        "s.shapes.add_textbox(Inches(9), Inches(1), Inches(4), Inches(1)).text_frame.text = 'Out'\np.save('deck.pptx')\n"
+        "d = Document(); d.add_heading('Plan', 1); d.add_paragraph('one two three'); d.save('plan.docx')\n"
+        "w = Workbook(); t = w.active\nfor r in csv.reader(open('data.csv')): t.append([r[0], int(r[1])])\nt['B3'] = '=SUM(B1:B2)'; t['C1'] = '12.50'; w.save('sums.xlsx')\nprint('done')\n");
+    CHECK(tool_ok("make", "{\"path\":\"all.py\"}", "goes past the edge") && exists("deck.pptx") && exists("plan.docx") && exists("sums.xlsx"));
+    CHECK(tool_ok("make", "{\"path\":\"all.py\"}", "headings: Plan") && tool_ok("make", "{\"path\":\"all.py\"}", "1 formulas") && tool_ok("make", "{\"path\":\"all.py\"}", "Figures written as text: C1"));
+    CHECK(tool_ok("look", "{\"path\":\"deck.pptx\"}", "All 1 slides") && tool_ok("look", "{\"path\":\"plan.docx\"}", "Part 1 of 1") && tool_ok("look", "{\"path\":\"sums.xlsx\"}", "Sheet 1 of 1"));
+    CHECK(!tool_ok("look", "{\"path\":\"deck.pptx\",\"page\":4}", "there are 1 slides") && !tool_ok("look", "{\"path\":\"sums.xlsx\",\"page\":2}", "there are 1 sheets") && !tool_ok("look", "{\"path\":\"all.py\"}", "") && !tool_ok("make", "{\"path\":\"../all.py\"}", "outside the project"));
+    script("none.py", "print('hi')\n");
+    CHECK(!tool_ok("make", "{\"path\":\"none.py\"}", "saved no .pptx"));
+    /* What the user made or changed stays. */
+    CHECK(shell("echo mine >> plan.docx") && !tool_ok("make", "{\"path\":\"all.py\"}", "changed by the user") && shell("tail -n 1 plan.docx | grep -q mine"));
+    script("evil.py", "import os, socket, subprocess\nfrom docx import Document\n"
+        "def t(f):\n try: f(); print('ALLOWED')\n except Exception as e: print('blocked')\n"
+        "t(lambda: open('/private/tmp/ds4-gui-evil', 'w'))\nt(lambda: socket.create_connection(('127.0.0.1', 80), 1))\nt(lambda: subprocess.run(['/bin/ls']))\nt(lambda: open(os.path.expanduser('~/.CFUserTextEncoding')).read())\nDocument().save('evil.docx')\n");
+    CHECK(tool_ok("make", "{\"path\":\"evil.py\"}", "blocked\nblocked\nblocked\nblocked\nSaved evil.docx"));
+    CHECK(shell("rm -rf *.py *.csv *.pptx *.docx *.xlsx"));
     use("code");
 }
 static void modeling(void) {
@@ -1194,7 +1254,7 @@ int main(void) {
     pthread_t t;
     pthread_create(&t, NULL, serve, NULL);
 #define RUN(f) do { f(); puts("ok " #f); } while (0)
-    RUN(parsing); RUN(watching); RUN(tools); RUN(harnesses); RUN(solids); RUN(drawings); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(asking); RUN(saving); RUN(files);
+    RUN(parsing); RUN(watching); RUN(tools); RUN(harnesses); RUN(solids); RUN(drawings); RUN(pages); RUN(documents); RUN(modeling); RUN(approvals); RUN(auto_edit); RUN(stopping); RUN(thinking); RUN(loops); RUN(context); RUN(failures); RUN(asking); RUN(saving); RUN(files);
     harness_free(mode);
     char cmd[1100];
     snprintf(cmd, sizeof cmd, "rm -r %s", dir);

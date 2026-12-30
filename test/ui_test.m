@@ -202,7 +202,7 @@ static NSSplitViewItem *side0(NSSplitViewController *s);
     CHECK([NSFileManager.defaultManager createDirectoryAtPath:deep withIntermediateDirectories:YES attributes:nil error:nil]);
     _working = nil; _chat.busy = NO;
     [self clearLog];                             // a new chat: the session can be chosen
-    CHECK(!_start.hidden && _harness.numberOfItems == 8 && [_harness itemAtIndex:2].indentationLevel == 2);
+    CHECK(!_start.hidden && _harness.numberOfItems == 10 && [_harness itemAtIndex:2].indentationLevel == 2);
     if ([NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"org.blenderfoundation.blender"]) CHECK(![_harness itemAtIndex:3].image.template && [_harness itemAtIndex:3].image.size.width == 16); // the icon of the app
     CHECK([_harness itemAtIndex:2].image.template && harnessIcon(@"no.such.app", @"").template && harnessIcon(@"", @""));
     [_harness selectItemAtIndex:2];
@@ -280,7 +280,7 @@ static NSString *saved(NSString *dir, NSString *folder, const char *title, const
     NSTextView *prompt = [w valueForKey:@"_prompt"];
     NSStackView *tools = [w valueForKey:@"_tools"];
     [window orderOut:nil];
-    CHECK([_harness.selectedItem.representedObject length] && table.numberOfRows == 6 && [own.title isEqualToString:@"Customize"] && !prompt.editable);
+    CHECK([_harness.selectedItem.representedObject length] && table.numberOfRows == 8 && [own.title isEqualToString:@"Customize"] && !prompt.editable);
     NSInteger (^row)(NSString *) = ^NSInteger(NSString *name) {
         for (NSInteger i = 0; i < table.numberOfRows; i++) if ([((NSTableCellView *)[w tableView:table viewForTableColumn:nil row:i]).textField.stringValue isEqualToString:name]) return i;
         return -1;
@@ -292,8 +292,8 @@ static NSString *saved(NSString *dir, NSString *folder, const char *title, const
     [table selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row(@"Python")] byExtendingSelection:NO];
     CHECK(tool(@"test") && !tool(@"test").enabled);
     [w create:@"Django" from:@"python" customize:NO];
-    CHECK(table.numberOfRows == 7 && table.selectedRow == row(@"Django") && prompt.editable && tool(@"bash").enabled);
-    CHECK(_harness.numberOfItems == 9 && [_harness itemAtIndex:5].indentationLevel == 3); // the start screen follows
+    CHECK(table.numberOfRows == 9 && table.selectedRow == row(@"Django") && prompt.editable && tool(@"bash").enabled);
+    CHECK(_harness.numberOfItems == 11 && [_harness itemAtIndex:5].indentationLevel == 3); // the start screen follows
     [_harness selectItemAtIndex:5];
     [self harnessChanged:nil];
     prompt.string = @"Use Django.";
@@ -371,7 +371,7 @@ static NSString *saved(NSString *dir, NSString *folder, const char *title, const
     NSPopUpButton *extends = [w valueForKey:@"_extends"];
     [table selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row(@"Python")] byExtendingSelection:NO];
     [own performClick:nil];                      // Customize
-    CHECK([own.title isEqualToString:@"Restore Original"] && !extends.enabled && table.numberOfRows == 7);
+    CHECK([own.title isEqualToString:@"Restore Original"] && !extends.enabled && table.numberOfRows == 9);
     [window close];
     [self clearLog];
 }

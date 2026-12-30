@@ -1,0 +1,9 @@
+{
+  "name": "Documents",
+  "extends": "files",
+  "icon": "doc.richtext",
+  "welcome": "What shall we write?\nAsk for a presentation, a document or a spreadsheet, or drop the data to put in it here.",
+  "mcp": [
+    { "command": "bash \"$HARNESS/server.sh\"", "tools": ["make", "look"], "approval": "never" }
+  ]
+}
